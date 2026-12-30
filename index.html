@@ -536,7 +536,7 @@
    - Backupのschema_version・Practice Runのversion・Analysis Packの build_id(replayAnalysisBuildId = コードのハッシュ)とは別物。これらには触れない・保存もしない(表示だけ)
    - build を更新するのは、HTMLを配布する人(リリースの度に build id を新しくする)
    ------------------------------------------------------------ */
-const APP_BUILD_INFO = Object.freeze({ version:'v0.6.3', build:'2026-12-26-02' });
+const APP_BUILD_INFO = Object.freeze({ version:'v0.6.4', build:'2026-12-30-01' });
 function appBuildTextPc(){ return APP_BUILD_INFO.version + ' · build ' + APP_BUILD_INFO.build; } // PC: 「v0.3.1 · build 2026-10-31-01」
 function appBuildLinesMobile(){ return ['Version: ' + APP_BUILD_INFO.version, 'Build: ' + APP_BUILD_INFO.build]; } // スマホ(☰メニュー): 「Version: v0.3.1」「Build: 2026-10-31-01」
 (function appBuildApply(){ const el = document.getElementById('appVersionBadge'); if(el) el.textContent = appBuildTextPc(); })(); // PC表示(スマホでは CSS で隠す)
@@ -4042,6 +4042,7 @@ function drawReplayChart(){
     replayPlotClip(ctx, layout, cssWidth, yTrain, ()=> dlDrawAnswerReview(ctx)); // [WEB修正] 答え合わせの後だけ、チャートタブで引いたお絵かきも(読み取り専用)
     if(typeof caeAssistDraw === 'function'){ try{ caeAssistDraw(ctx, layout, real, rs, left, right, cssWidth); }catch(e){ console.error('[CAE 補佐] 描画', e); } } // [v0.5.0 P4] CAE補佐(補佐つき練習を選んだ時だけ。読み取り専用)
     replayPlotClip(ctx, layout, cssWidth, yTrain, ()=> dlDrawReplay(ctx)); // [お絵かき] 練習中に引いた線(時刻+価格)。答え合わせの後も、同じ時刻・価格の位置に残る
+    replayPlotClip(ctx, layout, cssWidth, yTrain, ()=> dlProj1mDraw(ctx, 'replay')); // [v0.6.4 P3] 1分エイジ丸の5分足への投影(表示専用。お絵かき層の最前面。公開済みの時刻までの足にだけ)
     // 保有中・決済済みの、エントリー地点(▲買い/▼売り)と決済地点(反対向き)を、FTO練習ログと同じ矢印形で表示する。
     // 保存されている時刻は1分単位の正確な値なので、表示用の5分足バケットは描画のたびにここで計算する
     [...rs.closedTrades, ...rs.positions].forEach(pos=>{
@@ -7214,7 +7215,7 @@ function render(){
   `;
   if(state.view==='chart') mountChartView();
   if(state.view==='replay') mountReplayView();
-  if(state.view==='settings' && typeof webAgeSizePreviewDraw==='function') webAgeSizePreviewDraw(); if(state.view==='settings' && typeof webBdotPreviewDraw==='function') webBdotPreviewDraw(); // [2026-11-30] 設定タブ: エイジ丸の共通サイズのプレビュー
+  if(state.view==='settings' && typeof webAgeSizePreviewDraw==='function') webAgeSizePreviewDraw(); if(state.view==='settings' && typeof webBdotPreviewDraw==='function') webBdotPreviewDraw(); if(state.view==='settings' && typeof webAge1PreviewDraw==='function') webAge1PreviewDraw(); // [2026-11-30] 設定タブ: エイジ丸の共通サイズのプレビュー
   if(state.view==='table') mountImg2Previews();
   // パターン集/親パターン集/親テーブル/グループ管理(β)の4つは、すべて同じmountGroupBoardCharts経由。
   // どれも「カードDOMはbatch追加・月データはcache-onlyでlazy load・描画はIntersectionObserverで可視時のみ」
@@ -13398,6 +13399,7 @@ function m1PaneToggle(screen){
   m1PaneSync(screen);
 }
 function m1PaneSync(screen){ // ボタンの文言と1分足の領域を、いまの状態に合わせて、5分足(高さが変わる)と1分足を描き直す。Replay / Trade / 水平線 / 答え合わせの状態には、触れない
+  try{ dl1mAvailSync(screen); }catch(e){} // [v0.6.4 P3 / D9] 1分足ペインを閉じた = 1分エイジのツールをOFFにする
   const id = M1_PANE_IDS[screen], on = !!m1Pane.on[screen];
   const btn = document.getElementById(id.btn);
   if(btn){ btn.textContent = on ? '1分足を隠す' : '1分足を表示'; btn.setAttribute('aria-pressed', on ? 'true' : 'false'); btn.classList.toggle('ghost', !on); }
@@ -13629,7 +13631,7 @@ function m1PaneRender(screen, canvas, model){
   m1Pane.layout[screen] = null;
   const fail = msg=>{
     ctx.fillStyle = getCssVar('--sub'); ctx.font = "12px 'JetBrains Mono','SF Mono',Consolas,monospace"; ctx.textAlign = 'center'; ctx.textBaseline = 'middle'; ctx.fillText(msg, cssWidth/2, cssHeight/2); ctx.textAlign = 'left'; ctx.textBaseline = 'alphabetic';
-    m1Pane.drawn[screen] = { screen, ok:false, message:msg, count:0 };
+    m1Pane.drawn[screen] = { screen, ok:false, message:msg, count:0 }; dl1mAvailSync(screen);
   };
   if(!model || !model.ok){ fail(model ? model.message : ''); return; }
   const fk = model.frontierKey, cs = fk ? model.candles.filter(c=> m1Key(c) <= fk) : []; // 描画の入口の防止線: frontierKeyより先のM1は、ここで落とす
@@ -13732,6 +13734,7 @@ function m1PaneRender(screen, canvas, model){
     ctx.restore();
   }
   const dlRec = (screen === 'chart' || screen === 'replay') ? dlProjectToM1(ctx, screen, cs, lay) : null; // [2026-11-30] 5分足のお絵かきの投影(時刻 + 価格。太く・薄く)
+  const a1Rec = (screen === 'chart' || screen === 'replay') ? dl1mDraw(ctx, screen, cs, lay) : null; // [v0.6.4 P3] 1分エイジ丸(本体。お絵かき層の最前面)
   // チャート練習の価格系Overlay: 5分足と同じ関数を、同じ価格で呼ぶ(現在価格 / 20pipsバー / 建値ライン)。5分足側の記録(_pipsBar / _breakevenDrawn)は、書き換えない
   let pips = null, be = null, cur = null; const trades = [];
   if(model.replay && replayState){
@@ -13768,7 +13771,7 @@ function m1PaneRender(screen, canvas, model){
   const lastKey = m1Key(cs[lastReal]);
   if(info) info.textContent = ((screen === 'sld' && sldUi.drill && sldUi.drill.mode === 'TEST') ? lastKey.slice(11) : lastKey.slice(5))+' まで('+(model.future ? '読み込み済みの1分足は、未来側も表示します' : (model.rev ? '答え合わせ・予習: 5分足で見えている範囲の1分足も表示します' : '未来の1分足は表示しません'))+')'+(hiddenRight ? ' / 右の外に矢印 '+hiddenRight+'本(左へドラッグで見えます)' : '');
   m1Pane.drawn[screen] = { screen, ok:true, rev:!!model.rev, yTrain:clipY, cursorKey:model.cursorKey || null, count:lastReal-left+1, n, firstKey:m1Key(cs[left]), lastKey, frontierKey:fk, anchorKey:model.anchorKey, left, right, win:vp.win, nSlots:vp.nSlots, pan:vp.pan, minOffset:vp.minOffset, maxOffset:vp.maxOffset, hiddenRight,
-    minP, maxP, cw, off, padL, padT, plotH, axisX, cssWidth, cssHeight, visMaxH, visMinL, lines, arrows, highlights:hl, trades, current_price:cur, pips_bar:pips, breakeven:be, gold_lines:goldRec, ref_lines:refRec, time_guides:guideRec, indicators:indRec, line_close:lineCloseRec, econ_lines:econRec, sld_marks:sldRec, drawings:dlRec };
+    minP, maxP, cw, off, padL, padT, plotH, axisX, cssWidth, cssHeight, visMaxH, visMinL, lines, arrows, highlights:hl, trades, current_price:cur, pips_bar:pips, breakeven:be, gold_lines:goldRec, ref_lines:refRec, time_guides:guideRec, indicators:indRec, line_close:lineCloseRec, econ_lines:econRec, sld_marks:sldRec, drawings:dlRec, age1:a1Rec }; dl1mAvailSync(screen); // [v0.6.4 P3 / D9] 記録(m1Pane.drawn)を書いた後に、ツール(ボタンと mode)の可否を合わせる(書く前だと、1つ前の描画の結果で判断してしまう)
 }
 function m1PaneRedraw(screen){
   if(!m1Pane.on[screen]) return;
@@ -13795,6 +13798,7 @@ function m1PaneBind(screen, canvas){
   };
   canvas.onmousedown = ev=>{
     const L = m1Pane.layout[screen]; if(!L) return;
+    if(dl1mDown(screen, ev)) return; // [v0.6.4 P3] 1分エイジ丸のツール(置く / 選んでいる円をつかむ)の操作は、ここで使い切る(パンには渡さない)
     if(screen === 'chart') sldMk.downX1m = ev.offsetX; // [損切り問題作成] ドラッグ(パン)の後のクリックは、選択に使わない
     if(redMode()){ // 水平線モード中は、パンしない。既存の線の近く(縦10px以内)なら、ドラッグ調整(5分足と同じ)。固定済み(Entry後)・Review Modeでは、掴めない
       replayRedLineDrag = null; const lines = replayState.redLines || [];
@@ -21988,7 +21992,7 @@ function drawChart(){
   if(tradeOverlayState.mode!=='OFF' && !sldMkOn()) drawTradeOverlay(ctx, chartState._draw, candles);
   if(sldMkOn()) sldMkDrawOverlay(ctx, chartState._draw, candles); // [損切り問題作成] 登録済みの問題(E1 → SL1)と、選択中のEntry
   // ---- お絵かき(自分で引いた直線。時刻+価格に結び付く。Case Review / Step Replay 中は描かない。表示だけ) ----
-  if(!caseReviewBlind() && !sldMkOn()) dlDrawScreen(ctx, 'chart', dlGeom('chart'));
+  if(!caseReviewBlind() && !sldMkOn()){ dlDrawScreen(ctx, 'chart', dlGeom('chart')); dlProj1mDraw(ctx, 'chart'); } // [v0.6.4 P3] 1分エイジ丸の5分足への投影(表示専用。お絵かき層の最前面)
   if(typeof caeDrawChart === 'function') caeDrawChart(ctx); // [v0.4.3] CAE(認識添削)の重ね描き。読み取り専用。OFFの時は何も描かない
   if(typeof caeCausalDraw === 'function') caeCausalDraw(ctx); // [v0.5.0 P3] CAE 逐次認識(Step Replay中だけ。OFFが初期値・読み取り専用)
   // ---- SessionBandJST(チャート下部の帯) ----
@@ -25821,7 +25825,7 @@ const DL_COLORS = [['#FF9800','橙'], ['#FFFFFF','白'], ['#4FC3F7','水色'], [
 const DL_CIRCLE_COLORS = [['#FFEB3B','黄色'], [DL_COLORS[0][0],'オレンジ色'], ['#9ACD32','黄緑色'], [DL_COLORS[2][0],'水色'], ['#FF1493','ピンク色']];
 const dl = { items:[], loaded:false, tri:null, mode:{ chart:'off', replay:'off' }, show:{ chart:true, replay:true }, color:'#FF9800', colorCircle:'#FF9800', sel:null, selScr:null, drag:null, pending:null, live:null, down:null, edit:null, undo:{ chart:[], replay:[] }, rsRef:null, rsPhase:null, writes:0, lastWrite:null };
 function dlToolHidesTooltip(scr){ const m = dlModeOf(scr); return (m==='draw' || m==='hline' || m==='rect' || m==='circle' || m==='age' || m==='bdot' || m==='tribull' || m==='tribear') && dlActive(scr); } // 線 / 四角 / 丸 / エイジ丸を描く道具がONの間は、Tooltipを出さない
-function dlKindOf(it){ if(it && it.k==='tri') return 'tri'; return it && it.k==='rect' ? 'rect' : (it && it.k==='circle' ? 'circle' : (it && it.k==='age' ? 'age' : (it && it.k==='bdot' ? 'bdot' : 'line'))); }
+function dlKindOf(it){ if(it && it.k==='tri') return 'tri'; if(it && it.k==='age1') return 'age1'; /* [v0.6.4 P3] 1分足エイジ丸。未知のkindは 'line' になるため、明示する */ return it && it.k==='rect' ? 'rect' : (it && it.k==='circle' ? 'circle' : (it && it.k==='age' ? 'age' : (it && it.k==='bdot' ? 'bdot' : 'line'))); }
 /* [P1 エイジ丸] 「丸」(任意範囲を囲う annotation。対角2点の長方形に内接 = 楕円になる)とは別の道具。ダウ理論・Swing構造を見やすくする円。
    形 = 中心(時刻 t1 + 価格 p1)+ 半径 r(画面のpx)。画面の中心座標と半径で描く(ctx.arc)ので、横zoom・縦scale・チャートのresize・window resize のどれでも、常に真円(楕円にならない)。
    保存 = 同じ dl.items(別の保存先は無い。UI Preference chart_drawings_v1。Run / Backup / Analysis Pack には入らない)。item = { id, k:'age', t1, p1, t2:t1, p2:p1, r, c, ts }(t2 / p2 は中心と同じ値 = 既存の項目の形を満たすだけ。丸・四角・線の項目は、1文字も変わらない)
@@ -25857,8 +25861,8 @@ function dlActive(scr){ // その画面で、いま線の操作ができるか(�
 function dlSyncRs(){ // 練習の画面が入れ替わった(次の日へ・別の練習)時は、練習の線の操作状態を初期化する。答え合わせで状態が変わった時は、取り消しの履歴を空にする
   const rs = replayState;
   if(dl.rsRef !== rs){
-    dl.rsRef = rs; dl.rsPhase = rs ? replayFuturePhase(rs) : null; dl.undo.replay = []; dl.mode.replay = 'off'; if(dl.tri && dl.tri.scr==='replay') dl.tri = null;
-    if(dl.selScr==='replay'){ dl.sel = null; dl.selScr = null; }
+    dl.rsRef = rs; dl.rsPhase = rs ? replayFuturePhase(rs) : null; dl.undo.replay = []; dl.mode.replay = 'off'; if(dl.a1 && dl.a1.scr==='replay') dl.a1 = null; if(dl.a1ed && dl.a1ed.scr==='replay') dl.a1ed = null; if(dl.tri && dl.tri.scr==='replay') dl.tri = null;
+    if(dl.selScr==='replay' || dl.selScr==='review'){ dl.sel = null; dl.selScr = null; }
     if((dl.pending && dl.pending.scr==='replay') || (dl.live && dl.live.scr==='replay') || (dl.drag && dl.drag.scr==='replay') || (dl.down && dl.down.scr==='replay') || (dl.edit && dl.edit.scr==='replay')){ dl.pending = null; dl.live = null; dl.drag = null; dl.down = null; dl.edit = null; }
   } else if(rs){ const ph = replayFuturePhase(rs); if(ph !== dl.rsPhase){ dl.rsPhase = ph; dl.undo.replay = []; } }
 }
@@ -25881,7 +25885,7 @@ function dlPointAt(g, x, y){ // pixel → { t:'YYYY-MM-DD HH:MM', p:価格 }。x
   const f = Math.max(0, Math.min(1, (y - g.padT)/g.plotH));
   return { t:cd.date + ' ' + cd.time, p:g.maxP - f*(g.maxP - g.minP) };
 }
-function dlPx(g, it){ if(it && it.k==='bdot'){ const ic = dlIndexOf(it.t1, g.arr); if(ic==null) return null; const cx = g.idxToX(ic), cy = g.priceToY(it.p1); return { x1:cx, y1:cy, x2:cx, y2:cy, cx, cy, r:dlBdotR() }; } /* [v0.6.0 P2] 青丸赤丸: 中心 + 共通の半径(画面px)の真円 */ if(it && it.k==='age'){ const ic = dlIndexOf(it.t1, g.arr); if(ic==null) return null; const cx = g.idxToX(ic), cy = g.priceToY(it.p1); return { x1:cx, y1:cy, x2:cx, y2:cy, cx, cy, r:(g.ageR!=null ? g.ageR : dlAgeR()) }; } /* g.ageR = [Web 2026-12-16] NYの画像(ミニ)だけが渡す、その画像の大きさに合わせた半径(チャートタブ・練習・1分は未指定 = 共通サイズそのまま) */ if(it && it.k==='tri') return dlTriPx(g, it); /* [v0.6.3 P1] 三角持ち合い: 4つの端点 */ let i1 = dlIndexOf(it.t1, g.arr), i2 = dlIndexOf(it.t2, g.arr); if(g.farClamp && (i1==null || i2==null) && (dlKindOf(it)==='rect' || dlIsHLine(it))){ i1 = dlFarIndex(it.t1, g.arr, i1); i2 = dlFarIndex(it.t2, g.arr, i2); } /* [Web 2026-12-16] NYの画像だけ: 水平線 / 四角の端が、読み込んである足の外(別の月)にある時は、その方向の遠くに置く = 範囲内の部分は正確に描ける(縦の位置は価格だけで決まる / 範囲外の縦の辺は、どのみち見えない)。斜めの線・丸は、端の位置が足から決まるため、推測せず描かない */ if(i1==null || i2==null) return null; return { x1:g.idxToX(i1), y1:g.priceToY(it.p1), x2:g.idxToX(i2), y2:g.priceToY(it.p2) }; }
+function dlPx(g, it){ if(it && it.k==='age1') return null; /* [v0.6.4 P3] 1分足エイジ丸は、5分足の上に「図」としては存在しない(描画・当たり判定・編集は dlPx が null の図を飛ばす = 5分足側の全経路から除外される)。5分足への表示は dlProj1mDraw(表示専用) */ if(it && it.k==='bdot'){ const ic = dlIndexOf(it.t1, g.arr); if(ic==null) return null; const cx = g.idxToX(ic), cy = g.priceToY(it.p1); return { x1:cx, y1:cy, x2:cx, y2:cy, cx, cy, r:dlBdotR() }; } /* [v0.6.0 P2] 青丸赤丸: 中心 + 共通の半径(画面px)の真円 */ if(it && it.k==='age'){ const ic = dlIndexOf(it.t1, g.arr); if(ic==null) return null; const cx = g.idxToX(ic), cy = g.priceToY(it.p1); return { x1:cx, y1:cy, x2:cx, y2:cy, cx, cy, r:(g.ageR!=null ? g.ageR : dlAgeR()) }; } /* g.ageR = [Web 2026-12-16] NYの画像(ミニ)だけが渡す、その画像の大きさに合わせた半径(チャートタブ・練習・1分は未指定 = 共通サイズそのまま) */ if(it && it.k==='tri') return dlTriPx(g, it); /* [v0.6.3 P1] 三角持ち合い: 4つの端点 */ let i1 = dlIndexOf(it.t1, g.arr), i2 = dlIndexOf(it.t2, g.arr); if(g.farClamp && (i1==null || i2==null) && (dlKindOf(it)==='rect' || dlIsHLine(it))){ i1 = dlFarIndex(it.t1, g.arr, i1); i2 = dlFarIndex(it.t2, g.arr, i2); } /* [Web 2026-12-16] NYの画像だけ: 水平線 / 四角の端が、読み込んである足の外(別の月)にある時は、その方向の遠くに置く = 範囲内の部分は正確に描ける(縦の位置は価格だけで決まる / 範囲外の縦の辺は、どのみち見えない)。斜めの線・丸は、端の位置が足から決まるため、推測せず描かない */ if(i1==null || i2==null) return null; return { x1:g.idxToX(i1), y1:g.priceToY(it.p1), x2:g.idxToX(i2), y2:g.priceToY(it.p2) }; }
 function dlFarIndex(key, arr, idx){ if(idx!=null) return idx; if(!arr || !arr.length || !dlKeyOk(key)) return null; return key < (arr[0].date + ' ' + arr[0].time) ? -1e5 : 1e5; } // 足の外の時刻 = 左の外なら -1e5 / 右の外なら +1e5(足は作らない・補間しない。描く位置だけ)
 function dlRectBorderDist(x, y, q){ // 四角の「枠線」までの距離(外側 / 内側どちらからも)。枠線だけを選べる = 四角の中のチャートは今までどおり動かせる
   const l = Math.min(q.x1, q.x2), r = Math.max(q.x1, q.x2), t = Math.min(q.y1, q.y2), b = Math.max(q.y1, q.y2);
@@ -25913,8 +25917,9 @@ function dlHandles(it, q){ // 画面上のつかめる点。線 = 始点 p1 / �
 }
 const DL_GRAB_PX = 12, DL_BODY_PX = 10;
 function dlEditStart(scr, c){ // 選んでいる線 / 四角の上で押した時だけ、編集を始める(選んでいない線は、今までどおり = 選択 or パン)
-  if(!dl.sel || dl.selScr!==scr) return null;
-  const it = dlList(scr).find(x=> x.id===dl.sel); if(!it || dlLocked(scr, it)) return null;
+  const rv = (scr==='replay' && dl.selScr==='review'); // [v0.6.4 P2] 保存済みの図(チャートタブと共通の dl.items の実体)
+  if(!dl.sel || (dl.selScr!==scr && !rv)) return null;
+  const it = (rv ? dlRvList() : dlList(scr)).find(x=> x.id===dl.sel); if(!it || (!rv && dlLocked(scr, it))) return null;
   const g = dlGeom(scr); if(!g) return null;
   const q = dlPx(g, it); if(!q) return null;
   let best = null, bd = DL_GRAB_PX;
@@ -25923,10 +25928,10 @@ function dlEditStart(scr, c){ // 選んでいる線 / 四角の上で押した�
   if(!best){ if(dlItemDist(it, q, c.x, c.y) <= DL_BODY_PX) best = 'move'; }
   if(!best) return null;
   const i1 = dlIndexOf(it.t1, g.arr), i2 = dlIndexOf(it.t2, g.arr);
-  return { scr, id:it.id, h:best, x0:c.x, y0:c.y, orig:{ t1:it.t1, p1:it.p1, t2:it.t2, p2:it.p2, ...(it.k==='age' ? { r:it.r } : {}), ...(it.k==='tri' ? dlTriOrig(it) : {}) }, i1:Math.round(i1), i2:Math.round(i2), ...(it.k==='tri' ? { i3:Math.round(dlIndexOf(it.t3, g.arr)), i4:Math.round(dlIndexOf(it.t4, g.arr)) } : {}), moved:false };
+  return { scr, id:it.id, h:best, x0:c.x, y0:c.y, orig:{ t1:it.t1, p1:it.p1, t2:it.t2, p2:it.p2, ...(it.k==='age' ? { r:it.r } : {}), ...(it.k==='tri' ? dlTriOrig(it) : {}) }, i1:Math.round(i1), i2:Math.round(i2), ...(it.k==='tri' ? { i3:Math.round(dlIndexOf(it.t3, g.arr)), i4:Math.round(dlIndexOf(it.t4, g.arr)) } : {}), moved:false, rv }; // rv = 保存済みの図を直している
 }
 function dlEditApply(scr, ed, c){ // マウスの位置に合わせて、item の 時刻 / 価格 を更新する(足の中心へ吸着 = 描く時と同じ)
-  const it = dlList(scr).find(x=> x.id===ed.id), g = dlGeom(scr); if(!it || !g) return false;
+  const it = (ed.rv ? dlRvList() : dlList(scr)).find(x=> x.id===ed.id), g = dlGeom(scr); if(!it || !g) return false;
   if(it.k==='age' && ed.h==='r'){ const q = dlPx(g, it); if(!q) return false; it.r = Math.max(DL_AGE_MIN_R, Math.min(DL_AGE_MAX_R, Math.round(Math.hypot(c.x - q.cx, c.y - q.cy)))); return true; } // [P1] 中心を固定して、半径だけ変える
   if(it.k==='tri') return dlTriEditApply(it, ed, g, c); // [v0.6.3 P1] 三角持ち合い
   if(ed.h==='move'){
@@ -25965,7 +25970,7 @@ function dlDrawScreen(ctx, scr, g, img2, listOverride){ // listOverride = [WEB�
     const q = dlPx(g, it); if(!q) return;
     if(it.k==='bdot'){ // [v0.6.0 P2] 青丸赤丸: 塗りつぶしの真円(画面の中心 + 共通の半径 + 共通の不透明度)。NYの縮小画像(img2 === true)には描かない
       if(img2 === true) return;
-      const selB = !img2 && dl.sel===it.id && dl.selScr===scr;
+      const selB = dlSelDraw(img2, scr, it);
       if(selB){ ctx.save(); ctx.setLineDash([]); ctx.strokeStyle = 'rgba(255,255,255,0.9)'; ctx.lineWidth = 1.5; ctx.beginPath(); ctx.arc(q.cx, q.cy, q.r + 3, 0, Math.PI*2); ctx.stroke(); ctx.restore(); }
       ctx.save(); ctx.globalAlpha = dlBdotA(); ctx.fillStyle = it.c || DL_BDOT_COLORS[0][0]; ctx.beginPath(); ctx.arc(q.cx, q.cy, q.r, 0, Math.PI*2); ctx.fill(); ctx.restore();
       return;
@@ -25973,7 +25978,7 @@ function dlDrawScreen(ctx, scr, g, img2, listOverride){ // listOverride = [WEB�
     if(it.k==='age'){ // [P1] エイジ丸: 画面の中心 + 半径の真円(ctx.arc)。[Web 2026-12-16] NYの画像(img2 === true。ミニ・拡大)にも、保存されているエイジ丸を読み取り専用で描く(半径 = 共通サイズ。画像の大きさに合わせた半径は g.ageR で渡される = dlPx)。選択・つかみ・引いている途中は出さない
       if(img2 === true && g.rec) g.rec.push({ id:it.id, kind:'age', t1:it.t1, t2:it.t1, p1:it.p1, p2:it.p1, x1:q.cx, y1:q.cy, x2:q.cx, y2:q.cy, cx:q.cx, cy:q.cy, r:q.r, padL:g.padL, xMax:g.xMax,
         visible: q.cx + q.r >= g.padL && q.cx - q.r <= g.xMax && q.cy + q.r >= g.padT && q.cy - q.r <= g.padT + g.plotH }); // 描いた円の記録(表示専用。テストが座標を読む)
-      const selA = !img2 && dl.sel===it.id && dl.selScr===scr, colA = dlAgeShowColor(it.c || '#FF9800'); // [v0.6.0 P1] 保存値 → 表示色(エイジ丸だけ)
+      const selA = dlSelDraw(img2, scr, it), colA = dlAgeShowColor(it.c || '#FF9800'); // [v0.6.0 P1] 保存値 → 表示色(エイジ丸だけ)
       if(selA){ ctx.setLineDash([]); ctx.strokeStyle = 'rgba(255,255,255,0.35)'; ctx.lineWidth = 6; ctx.beginPath(); ctx.arc(q.cx, q.cy, q.r, 0, Math.PI*2); ctx.stroke(); }
       ctx.strokeStyle = colA; ctx.lineWidth = selA ? 2.4 : ((img2 === true && g.ageLw) ? g.ageLw : 1.6); ctx.setLineDash(it.ph==='ANSWER_REVIEW' ? [7,4] : []); ctx.beginPath(); ctx.arc(q.cx, q.cy, q.r, 0, Math.PI*2); ctx.stroke(); ctx.setLineDash([]);
       if(selA){ ctx.fillStyle = colA; dlHandles(it, q).forEach(({ x, y })=>{ ctx.beginPath(); ctx.arc(x, y, 4.5, 0, Math.PI*2); ctx.fill(); ctx.strokeStyle = '#fff'; ctx.lineWidth = 1; ctx.stroke(); }); }
@@ -25982,7 +25987,7 @@ function dlDrawScreen(ctx, scr, g, img2, listOverride){ // listOverride = [WEB�
     if(img2 && g.rec) g.rec.push({ id:it.id, kind:dlKindOf(it), t1:it.t1, t2:it.t2, p1:it.p1, p2:it.p2, x1:q.x1, y1:q.y1, x2:q.x2, y2:q.y2, padL:g.padL, xMax:g.xMax,
       visible: Math.max(q.x1, q.x2) >= g.padL && Math.min(q.x1, q.x2) <= g.xMax && Math.max(q.y1, q.y2) >= g.padT && Math.min(q.y1, q.y2) <= g.padT + g.plotH }); // 描いた図の記録(表示専用。テストが座標を読む)。visible = プロットに少しでも掛かるか(掛からない図は、clipで見えない = 端に寄せて描かない)
     if(it.k==='tri'){ dlTriDraw(ctx, scr, g, it, q, img2); return; } // [v0.6.3 P1] 三角持ち合い: 2本の線 + 端点4つ
-    const kd = dlKindOf(it), sel = !img2 && dl.sel===it.id && dl.selScr===scr, col = it.c || '#FF9800', isRect = kd==='rect', isCircle = kd==='circle', isBox = isRect || isCircle;
+    const kd = dlKindOf(it), sel = dlSelDraw(img2, scr, it), col = it.c || '#FF9800', isRect = kd==='rect', isCircle = kd==='circle', isBox = isRect || isCircle;
     const rx = Math.min(q.x1, q.x2), ry = Math.min(q.y1, q.y2), rw = Math.abs(q.x2 - q.x1), rh = Math.abs(q.y2 - q.y1);
     const shapePath = ()=>{ ctx.beginPath(); if(isCircle) ctx.ellipse(rx + rw/2, ry + rh/2, rw/2, rh/2, 0, 0, Math.PI*2); else if(isRect) ctx.rect(rx, ry, rw, rh); else { ctx.moveTo(q.x1, q.y1); ctx.lineTo(q.x2, q.y2); } }; // [b8] 丸 = 対角の2点の長方形に内接する楕円(真円には揃えない)
     if(sel){ ctx.setLineDash([]); ctx.strokeStyle = 'rgba(255,255,255,0.35)'; ctx.lineWidth = 6; shapePath(); ctx.stroke(); if(isCircle){ ctx.strokeStyle = 'rgba(255,255,255,0.28)'; ctx.lineWidth = 1; ctx.setLineDash([3,3]); ctx.beginPath(); ctx.rect(rx, ry, rw, rh); ctx.stroke(); ctx.setLineDash([]); } } // 選んでいる丸は、つかめる角(内接する長方形)も薄い点線で見せる
@@ -26026,7 +26031,7 @@ function dlIndexOfM1(key, arr, allowRight){ // 時刻 → 1分足の位置。範
   return dlIndexOf(key, arr);
 }
 function dlProjectToM1(ctx, screen, cs, lay){ // 1分足ペインの上に、5分足の図を写す。戻り値 = 描いた図の記録(表示専用)
-  const items = dlM1Items(screen), rec = []; if(!items.length || !cs || !cs.length || !lay) return rec;
+  const items = dlM1Items(screen).filter(it=> it.k !== 'age1'), rec = []; if(!items.length || !cs || !cs.length || !lay) return rec; // [v0.6.4 P3] 1分エイジ丸は、1分足では dl1mDraw が描く(ここでは写さない)
   const allowRight = screen === 'chart', S = DL_PROJ_STYLE, lw = S.baseWidth * S.widthRatio;
   ctx.save(); ctx.beginPath(); ctx.rect(lay.padL, lay.padT, Math.max(0, lay.axisX - lay.padL), lay.plotH); ctx.clip(); ctx.lineCap = 'round';
   items.forEach(it=>{
@@ -26087,11 +26092,11 @@ function dlSegLongEnough(g, a, b, kind){
   return dlIsBoxKind(kind) ? (dx >= 4 && dy >= 4) : Math.hypot(dx, dy) >= 4; // 四角・丸は、幅も高さも4px以上(つぶれた四角・丸は作らない)
 }
 function dlAdd(scr, a, b, kind, rad, extra){ // rad = エイジ丸の半径(画面px)。それ以外の道具は、従来どおり(第5引数なし)
-  const it = { id:'dl_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6), t1:a.t, p1:a.p, t2:b.t, p2:b.p, c:(kind==='bdot' ? dl.colorBdot : ((kind==='circle' || kind==='age') ? dl.colorCircle : dl.color)), ts:Date.now() };
+  const it = { id:'dl_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6), t1:a.t, p1:a.p, t2:b.t, p2:b.p, c:(kind==='bdot' ? dl.colorBdot : ((kind==='circle' || kind==='age' || kind==='age1') ? dl.colorCircle : dl.color)), ts:Date.now() };
   if(kind==='rect') it.k = 'rect';
   else if(kind==='circle') it.k = 'circle'; // [b8] 丸 = k:'circle'(同じ dl.items。別の保存先は無い)
   else if(kind==='hline'){ it.k = 'hline'; it.p2 = it.p1; } // [2026-11-30] 水平線 = 線の項目 + k:'hline'。終点の価格 = 始点の価格
-  else if(kind==='age'){ it.k = 'age'; it.r = rad; it.t2 = a.t; it.p2 = a.p; } else if(kind==='bdot'){ it.k = 'bdot'; it.t2 = a.t; it.p2 = a.p; } // [v0.6.0 P2] 青丸赤丸 = 中心(t1 / p1)のみ。t2 / p2 は中心と同じ(半径・不透明度は共通設定) // [P1] エイジ丸 = 中心(t1 / p1)+ 半径 r(画面px)。t2 / p2 は中心と同じ
+  else if(kind==='age'){ it.k = 'age'; it.r = rad; it.t2 = a.t; it.p2 = a.p; } else if(kind==='age1'){ it.k = 'age1'; it.t2 = a.t; it.p2 = a.p; } /* [v0.6.4 P3] 1分足エイジ丸 = 中心(t1 = 1分足の時刻 / p1)のみ。大きさは共通設定 */ else if(kind==='bdot'){ it.k = 'bdot'; it.t2 = a.t; it.p2 = a.p; } // [v0.6.0 P2] 青丸赤丸 = 中心(t1 / p1)のみ。t2 / p2 は中心と同じ(半径・不透明度は共通設定) // [P1] エイジ丸 = 中心(t1 / p1)+ 半径 r(画面px)。t2 / p2 は中心と同じ
   if(kind==='tri' && extra){ Object.assign(it, extra); it.k = 'tri'; dlTriSync(it); } // [v0.6.3 P1] 三角持ち合い = k:'tri' + 種類(tri)+ 2本の線(t1〜p4)+ 開始・終了(t_start / t_end)
   if(scr==='replay'){ const rs = replayState; it.ph = replayFuturePhase(rs); it.cur = (rs._vp && rs._vp.lastRealTime) || null; }
   dlList(scr).push(it); dlPushUndo(scr, { t:'add', id:it.id }); dl.sel = it.id; dl.selScr = scr;
@@ -26121,7 +26126,7 @@ function dlUndo(scr){
   if(op.t==='add'){ const i = list.findIndex(x=> x.id===op.id); if(i >= 0 && !dlLocked(scr, list[i])) list.splice(i, 1); if(dl.sel===op.id){ dl.sel = null; dl.selScr = null; } }
   else if(op.t==='remove'){ list.splice(Math.min(op.idx, list.length), 0, op.item); }
   else if(op.t==='clear'){ op.items.slice().sort((a, b)=> a.idx - b.idx).forEach(g=> list.splice(Math.min(g.idx, list.length), 0, g.item)); }
-  else if(op.t==='edit'){ const it = list.find(x=> x.id===op.id); if(it && !dlLocked(scr, it)) Object.assign(it, op.before); } // 端点 / 角 / 本体の移動を、直前の形に戻す
+  else if(op.t==='edit'){ const it = list.find(x=> x.id===op.id); if(it && !dlLocked(scr, it)) Object.assign(it, op.before); } else if(op.t==='rvedit' || op.t==='rvremove'){ return dlRvUndo(op); } // 端点 / 角 / 本体の移動を、直前の形に戻す // [v0.6.4 P2] 保存済みの図: 同じオブジェクト(同じID・同じ内容)を戻す
   dlAfterChange(scr); return true;
 }
 function dlSetColor(c, kind){ // kind = 'circle'([b8] 丸の5色) / 省略 = 従来(線・四角の5色。呼び出し方は変わらない)
@@ -26133,8 +26138,9 @@ function dlToggleShow(scr){ dl.show[scr] = !dl.show[scr]; dlRedraw(scr); dlUiSyn
 function dlToggleMode(scr, m){
   if(scr==='chart' && sldMkOn()) sldMkOff(true);
   dlSyncRs();
-  const next = dlModeOf(scr)===m && dlActive(scr) ? 'off' : m;
-  dl.mode[scr] = next; dl.pending = null; dl.live = null; dl.drag = null; dl.down = null; dl.edit = null; dl.tri = null;
+  let next = dlModeOf(scr)===m && dlActive(scr) ? 'off' : m;
+  if(next==='age1' && !dl1mAvail(scr)){ next = 'off'; try{ showToast('1分エイジは、1分足を表示している時だけ使えます(「1分足を表示」を押してください)'); }catch(e){} } // [v0.6.4 P3 / D9]
+  dl.mode[scr] = next; dl.pending = null; dl.live = null; dl.drag = null; dl.down = null; dl.edit = null; dl.tri = null; dl.a1 = null; dl.a1ed = null;
   if(next==='draw' || next==='hline' || next==='rect' || next==='circle' || next==='age' || next==='bdot' || next==='tribull' || next==='tribear'){ if(scr==='chart') hideChartTooltip(); else { const rt = document.getElementById('replayChartTooltip'); if(rt) rt.style.display = 'none'; } } // 描く道具をONにした瞬間に、出ているTooltipも消す
   if(next !== 'off'){
     dl.show[scr] = true;
@@ -26144,11 +26150,11 @@ function dlToggleMode(scr, m){
   if(scr==='chart') render(); else if(replayState && typeof refreshReplayView==='function') refreshReplayView();
   dlUiSync();
 }
-function dlDeleteSelected(scr){ if(dl.sel && dl.selScr===scr) dlRemove(scr, dl.sel); }
+function dlDeleteSelected(scr){ if(scr==='replay' && dl.sel && dl.selScr==='review'){ dlRvRemove(dl.sel); return; } if(dl.sel && dl.selScr===scr) dlRemove(scr, dl.sel); } // [v0.6.4 P2] 保存済みの図の削除 = dl.items から外す(取り消しで同じID・同じ内容に戻る)
 // ---- マウス / タッチ(スマホは、既存の橋渡しがタッチをマウスのイベントに変えて渡す) ----
 function dlDown(scr, ev){ // true = この操作は線の操作として使った(チャートのパン・既存の処理には渡さない)
   dlSyncRs();
-  const m = dlModeOf(scr); if(m==='off' || !dlActive(scr)) return false;
+  const m = dlModeOf(scr); if(m==='off' || m==='age1' || !dlActive(scr)) return false; // [v0.6.4 P3] 1分エイジ(age1)は、1分足ペインで置く(5分足のクリックは使わない)
   const g = dlGeom(scr); if(!g) return false;
   const c = dlCanvasXY(g, ev);
   if(m==='select'){
@@ -26177,13 +26183,13 @@ function dlMove(scr, ev){
 function dlUp(scr, ev){
   if(dl.edit && dl.edit.scr===scr){ // 直す操作の終わり: 形が小さすぎれば元に戻す / 動いていれば、取り消し1回ぶんとして記録して保存
     const ed = dl.edit; dl.edit = null;
-    const it = dlList(scr).find(x=> x.id===ed.id), g = dlGeom(scr);
+    const it = (ed.rv ? dlRvList() : dlList(scr)).find(x=> x.id===ed.id), g = dlGeom(scr);
     if(it && g){
       const c = dlCanvasXY(g, ev); dlEditApply(scr, ed, c);
       const changed = it.t1!==ed.orig.t1 || it.p1!==ed.orig.p1 || it.t2!==ed.orig.t2 || it.p2!==ed.orig.p2 || (it.k==='age' && it.r!==ed.orig.r) || (it.k==='tri' && dlTriChanged(it, ed.orig));
       if(changed && it.k==='tri'){ dlTriSync(it); const v = dlTriDirCheck(it); if(!v.ok){ Object.assign(it, ed.orig); showToast(v.msg + '。元の形に戻しました'); dlRedraw(scr); dlUiSync(); return true; } } // [v0.6.3 P1] 三角: 向きが合わなくなる直し方は、元に戻す
       if(changed && !dlItemOkSize(g, it)){ Object.assign(it, ed.orig); dlRedraw(scr); dlUiSync(); return true; }
-      if(changed){ dlPushUndo(scr, { t:'edit', id:it.id, before:ed.orig }); dlAfterChange(scr); return true; }
+      if(changed){ dlPushUndo(scr, { t:(ed.rv ? 'rvedit' : 'edit'), id:it.id, before:ed.orig }); if(ed.rv) dlRvAfterChange(); else dlAfterChange(scr); return true; } // [v0.6.4 P2] 保存済みの図 = dl.items を保存して描き直すだけ(練習の線の同期は通さない)
     }
     dlRedraw(scr); return true;
   }
@@ -26218,7 +26224,7 @@ function dlUp(scr, ev){
     const d = dl.down; dl.down = null;
     const g = dlGeom(scr); if(!g) return false;
     const c = dlCanvasXY(g, ev);
-    if(Math.hypot(c.x - d.x, c.y - d.y) < 5){ const hit = dlHit(scr, c.x, c.y); dl.sel = hit ? hit.id : null; dl.selScr = hit ? scr : null; dlRedraw(scr); dlUiSync(); }
+    if(Math.hypot(c.x - d.x, c.y - d.y) < 5){ const pk = dlPick(scr, c.x, c.y); dl.sel = pk ? pk.id : null; dl.selScr = pk ? pk.scr : null; dlPickToast(pk); dlRedraw(scr); dlUiSync(); } // [v0.6.4 P2] 編集できない判断記録より、保存済み・編集できる図を優先して選ぶ
     return false;
   }
   return false;
@@ -26231,10 +26237,11 @@ function dlOnKey(ev){
   if(dlModeOf(scr)==='off' || !dlActive(scr)) return;
   if(replayIsTyping(ev.target) || replayIsTyping(document.activeElement)) return;
   if(ev.key==='Escape'){
-    if(dl.edit){ const it = dlList(dl.edit.scr).find(x=> x.id===dl.edit.id); if(it) Object.assign(it, dl.edit.orig); dl.edit = null; ev.preventDefault(); dlRedraw(scr); return; } // 直している途中のEsc = 元の形へ
+    if(dl.a1ed){ dl1mEditCancel(); ev.preventDefault(); return; } // [v0.6.4 P3] 1分エイジ丸を動かしている途中のEsc = 元の位置へ
+    if(dl.edit){ const it = (dl.edit.rv ? dlRvList() : dlList(dl.edit.scr)).find(x=> x.id===dl.edit.id); if(it) Object.assign(it, dl.edit.orig); dl.edit = null; ev.preventDefault(); dlRedraw(scr); return; } // 直している途中のEsc = 元の形へ
     if(dl.pending || dl.live || dl.drag){ dl.pending = null; dl.live = null; dl.drag = null; ev.preventDefault(); dlRedraw(scr); return; } if(dl.tri){ dl.tri = null; ev.preventDefault(); dlRedraw(scr); dlUiSync(); } return; // [v0.6.3 P1] 三角: 1本目を引いた後のEsc = 三角をやり直す
   }
-  if((ev.key==='Delete' || ev.key==='Backspace') && dl.sel && dl.selScr===scr){ ev.preventDefault(); dlRemove(scr, dl.sel); }
+  if((ev.key==='Delete' || ev.key==='Backspace') && dl.sel && (dl.selScr===scr || (scr==='replay' && dl.selScr==='review'))){ ev.preventDefault(); dlDeleteSelected(scr); }
 }
 document.addEventListener('keydown', dlOnKey);
 /* ============================================================
@@ -26251,7 +26258,7 @@ document.addEventListener('keydown', dlOnKey);
 function dlNewFid(){ let id; do{ id = 'dl_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6); } while(dl.items.some(x=> x.id===id)); return id; }
 function dlMirrorOf(x, fid){ // 練習の線 → 正式な線(dl.items の形。ph / cur / fid は持たない)
   const m = { id:fid, t1:x.t1, p1:+x.p1, t2:x.t2, p2:+x.p2, c:(typeof x.c==='string' && /^#[0-9A-Fa-f]{6}$/.test(x.c)) ? x.c : '#FF9800', ts:isFinite(x.ts) ? +x.ts : Date.now() };
-  if(x.k==='rect') m.k = 'rect'; else if(x.k==='circle') m.k = 'circle'; else if(x.k==='age'){ m.k = 'age'; m.r = Math.round(+x.r); } else if(x.k==='bdot'){ m.k = 'bdot'; } else if(x.k==='hline'){ m.k = 'hline'; m.p2 = m.p1; } else if(x.k==='tri'){ m.k = 'tri'; Object.assign(m, dlTriCopy(x)); m.p2 = m.p1; }
+  if(x.k==='rect') m.k = 'rect'; else if(x.k==='circle') m.k = 'circle'; else if(x.k==='age'){ m.k = 'age'; m.r = Math.round(+x.r); } else if(x.k==='bdot'){ m.k = 'bdot'; } else if(x.k==='age1'){ m.k = 'age1'; m.t2 = m.t1; m.p2 = m.p1; } else if(x.k==='hline'){ m.k = 'hline'; m.p2 = m.p1; } else if(x.k==='tri'){ m.k = 'tri'; Object.assign(m, dlTriCopy(x)); m.p2 = m.p1; }
   return m;
 }
 function dlSameShape(m, x){ return m.t1===x.t1 && m.p1===+x.p1 && m.t2===x.t2 && m.p2===+x.p2 && (m.c||'')===(x.c||'') && (m.k||'')===(x.k||'') && (m.k!=='age' || m.r===Math.round(+x.r)) && (m.k!=='tri' || dlTriSame(m, x)); }
@@ -26274,7 +26281,7 @@ function dlReconcileReview(){ // 練習画面の線の操作の後(dlAfterChange
   if(added && !rs._fmapToast){ rs._fmapToast = true; showToast('答え合わせの後に引いた線は、チャートタブのお絵かきにも保存されます(練習中の線は保存されません)'); }
   return changed;
 }
-function dlNormItems(arr){ return Array.isArray(arr) ? arr.filter(x=> dlItemOk(x) && (x.k!=='age' || (isFinite(x.r) && +x.r>=DL_AGE_MIN_R && +x.r<=DL_AGE_MAX_R)) && (x.k!=='tri' || dlTriFieldsOk(x))).map(x=> ({ id:x.id, t1:x.t1, p1:+x.p1, t2:x.t2, p2:(x.k==='hline' ? +x.p1 : +x.p2), ...(x.k==='rect' ? { k:'rect' } : (x.k==='circle' ? { k:'circle' } : (x.k==='age' ? { k:'age', r:Math.round(+x.r) } : (x.k==='bdot' ? { k:'bdot' } : (x.k==='hline' ? { k:'hline' } : (x.k==='tri' ? dlTriNormFields(x) : {})))))), c:(typeof x.c==='string' && /^#[0-9A-Fa-f]{6}$/.test(x.c)) ? x.c : '#FF9800', ts:isFinite(x.ts) ? +x.ts : 0 })) : []; } // 保存された線の読み込み(dlLoad)と、Backupの復元(importAllData)で、同じ検査・同じ形にする
+function dlNormItems(arr){ return Array.isArray(arr) ? arr.filter(x=> dlItemOk(x) && (x.k!=='age' || (isFinite(x.r) && +x.r>=DL_AGE_MIN_R && +x.r<=DL_AGE_MAX_R)) && (x.k!=='tri' || dlTriFieldsOk(x))).map(x=> ({ id:x.id, t1:x.t1, p1:+x.p1, t2:(x.k==='age1' ? x.t1 : x.t2), p2:((x.k==='hline' || x.k==='age1') ? +x.p1 : +x.p2), ...(x.k==='rect' ? { k:'rect' } : (x.k==='circle' ? { k:'circle' } : (x.k==='age' ? { k:'age', r:Math.round(+x.r) } : (x.k==='bdot' ? { k:'bdot' } : (x.k==='hline' ? { k:'hline' } : (x.k==='tri' ? dlTriNormFields(x) : (x.k==='age1' ? { k:'age1' } : {}))))))), c:(typeof x.c==='string' && /^#[0-9A-Fa-f]{6}$/.test(x.c)) ? x.c : '#FF9800', ts:isFinite(x.ts) ? +x.ts : 0 })) : []; } // 保存された線の読み込み(dlLoad)と、Backupの復元(importAllData)で、同じ検査・同じ形にする
 // ---- 保存(UI Preference chart_drawings_v1。[Web 2026-11-28] Backupには、正式なお絵かき = dl.items が chartDrawings として入る。練習中の一時の線は入らない) ----
 function dlSave(){
   const payload = JSON.stringify({ v:1, items:dl.items });
@@ -26292,17 +26299,18 @@ async function dlLoad(){ // 保存先から1回だけ読む(無い・壊れて�
 // ---- ボタン(チャートタブのツールバー / チャート練習のツールバー / スマホの ☰ メニュー) ----
 function dlUiInner(scr, style){
   dlSyncRs();
-  const m = dlModeOf(scr), act = dlActive(scr), on = k=> m===k && act, list = dlList(scr), selOk = !!(dl.sel && dl.selScr===scr && list.some(x=> x.id===dl.sel));
+  const m = dlModeOf(scr), act = dlActive(scr), on = k=> m===k && act, list = dlList(scr), selOk = !!(dl.sel && dl.selScr===scr && list.some(x=> x.id===dl.sel)) || !!(scr==='replay' && dl.sel && dl.selScr==='review' && dlRvList().some(x=> x.id===dl.sel));
   const tk = style==='tk', tkc = style==='tkc' /* スマホのチャートタブのツールバー(ボタンの見た目は btn sm のまま。色の丸だけ 44px のタップ範囲にする) */, ov = style==='ov', cls = (isOn, extra)=> tk ? `tk-opt${isOn ? ' tk-on' : ''}` : ov ? `dl-ov${isOn ? ' on' : ''}` : `btn ${isOn ? '' : 'ghost'} sm`;
   const after = (scr==='replay' && tk) ? ';tkDrawerClose()' : '';
-  const dis = d=> d ? ' disabled' : '';
+  const dis = d=> d ? ' disabled' : ''; const a1ok = dl1mAvail(scr); // [v0.6.4 P3] 1分エイジ: 1分足ペインが開いている時だけ押せる
   // スマホ(tk / tkc)は、タップする範囲(ボタン)を 44×44px にし、見える色の丸(28px)はその中に置く(押し間違い防止・スマホの「操作は44px以上」の決まり)。PC(ov / 通常)は従来どおりの小さい丸
-  const bd = on('bdot'), circ = on('circle') || on('age'), pal = bd ? DL_BDOT_COLORS : (circ ? DL_CIRCLE_COLORS : DL_COLORS), curCol = bd ? dl.colorBdot : (circ ? dl.colorCircle : dl.color), ckArg = bd ? ",'bdot'" : (circ ? ",'circle'" : ''), cLbl = bd ? '青丸赤丸の色' : (circ ? '丸の色' : '線の色'), cTtl = bd ? '次に置く丸の色' : (circ ? '次に引く丸の色' : '次に引く線の色'); // [v0.6.0 P2] 青丸赤丸がONの間は、青・赤の2色だけ // [b8] 丸の道具がONの間だけ、丸の5色を出す(線・四角のパレットは、そのまま)
+  const bd = on('bdot'), circ = on('circle') || on('age') || on('age1'), pal = bd ? DL_BDOT_COLORS : (circ ? DL_CIRCLE_COLORS : DL_COLORS), curCol = bd ? dl.colorBdot : (circ ? dl.colorCircle : dl.color), ckArg = bd ? ",'bdot'" : (circ ? ",'circle'" : ''), cLbl = bd ? '青丸赤丸の色' : (circ ? '丸の色' : '線の色'), cTtl = bd ? '次に置く丸の色' : (circ ? '次に引く丸の色' : '次に引く線の色'); // [v0.6.0 P2] 青丸赤丸がONの間は、青・赤の2色だけ // [b8] 丸の道具がONの間だけ、丸の5色を出す(線・四角のパレットは、そのまま)
   const dots = pal.map(([c, name])=> (tk || tkc)
-    ? `<button type="button" data-dl-color="${c}" aria-label="${cLbl}: ${name}" aria-pressed="${curCol===c}" title="${cTtl}: ${name}" onclick="dlSetColor('${c}'${ckArg})" style="width:44px;height:44px;padding:0;margin:0;border:0;background:transparent;display:inline-flex;align-items:center;justify-content:center;cursor:pointer;"><span aria-hidden="true" style="display:block;width:28px;height:28px;box-sizing:border-box;border-radius:50%;background:${on('age') ? dlAgeShowColor(c) : c};border:2px solid ${curCol===c ? '#fff' : 'transparent'};"></span></button>`
-    : `<button type="button" data-dl-color="${c}" aria-label="${cLbl}: ${name}" aria-pressed="${curCol===c}" title="${cTtl}: ${name}" onclick="dlSetColor('${c}'${ckArg})" style="width:${ov ? 14 : 18}px;height:${ov ? 14 : 18}px;border-radius:50%;background:${on('age') ? dlAgeShowColor(c) : c};border:2px solid ${curCol===c ? '#fff' : 'transparent'};cursor:pointer;padding:0;"></button>`).join('');
+    ? `<button type="button" data-dl-color="${c}" aria-label="${cLbl}: ${name}" aria-pressed="${curCol===c}" title="${cTtl}: ${name}" onclick="dlSetColor('${c}'${ckArg})" style="width:44px;height:44px;padding:0;margin:0;border:0;background:transparent;display:inline-flex;align-items:center;justify-content:center;cursor:pointer;"><span aria-hidden="true" style="display:block;width:28px;height:28px;box-sizing:border-box;border-radius:50%;background:${(on('age') || on('age1')) ? dlAgeShowColor(c) : c};border:2px solid ${curCol===c ? '#fff' : 'transparent'};"></span></button>`
+    : `<button type="button" data-dl-color="${c}" aria-label="${cLbl}: ${name}" aria-pressed="${curCol===c}" title="${cTtl}: ${name}" onclick="dlSetColor('${c}'${ckArg})" style="width:${ov ? 14 : 18}px;height:${ov ? 14 : 18}px;border-radius:50%;background:${(on('age') || on('age1')) ? dlAgeShowColor(c) : c};border:2px solid ${curCol===c ? '#fff' : 'transparent'};cursor:pointer;padding:0;"></button>`).join('');
   const n = list.length, review = scr==='replay' && replayState && replayFuturePhase(replayState)==='ANSWER_REVIEW';
-  return `<button type="button" id="dlHLineBtn_${scr}" data-dl-btn="hline" class="${cls(on('hline'))}" aria-pressed="${on('hline')}" onclick="dlToggleMode('${scr}','hline')${after}" title="ONの間は、ドラッグ(または2か所をクリック / タップ)で水平線を引けます。始点の価格で、終点の価格は固定されるので、上下のズレで斜めになりません。動かしても水平のままです(トレード用の水平線モード・赤水平線とは別のものです)。Escで途中キャンセル">${on('hline') ? '✓ ' : ''}― 水平線</button>`
+  return `<button type="button" id="dlAge1Btn_${scr}" data-dl-btn="age1" class="${cls(on('age1'))}" aria-pressed="${on('age1')}" onclick="dlToggleMode('${scr}','age1')${after}"${dis(!a1ok)} title="1分足ペインに、エイジ丸(円)を置きます。ONの間は、1分足をクリック(タップ)するだけで、設定した大きさの円がその場所に置かれます(続けて置けます)。置いた円は、5分足に小さな丸(外側が白・中が色)として自動で表示されます(5分足の中の何分目かが、横の位置で分かります。表示だけで、5分足では選べません)。大きさ・投影の丸の設定は「設定」タブの「お絵かき」。1分足ペインを表示している時だけ使えます">${on('age1') ? '✓ ' : ''}◎ 1分エイジ</button>`
+    + `<button type="button" id="dlHLineBtn_${scr}" data-dl-btn="hline" class="${cls(on('hline'))}" aria-pressed="${on('hline')}" onclick="dlToggleMode('${scr}','hline')${after}" title="ONの間は、ドラッグ(または2か所をクリック / タップ)で水平線を引けます。始点の価格で、終点の価格は固定されるので、上下のズレで斜めになりません。動かしても水平のままです(トレード用の水平線モード・赤水平線とは別のものです)。Escで途中キャンセル">${on('hline') ? '✓ ' : ''}― 水平線</button>`
     + `<button type="button" id="dlDrawBtn_${scr}" data-dl-btn="draw" class="${cls(on('draw'))}" aria-pressed="${on('draw')}" onclick="dlToggleMode('${scr}','draw')${after}" title="トレンドライン: ONの間は、ドラッグ(または2か所をクリック / タップ)で直線を引けます。線は時刻と価格に結び付くので、動かしてもローソク足からズレません。Escで途中キャンセル">${on('draw') ? '✓ ' : ''}✏ トレンドライン</button>`
     + `<button type="button" id="dlRectBtn_${scr}" data-dl-btn="rect" class="${cls(on('rect'))}" aria-pressed="${on('rect')}" onclick="dlToggleMode('${scr}','rect')${after}" title="ONの間は、ドラッグ(または2か所をクリック / タップ)で四角(枠線だけ)を作れます。対角の2点が時刻と価格に結び付くので、動かしてもローソク足からズレません。レンジ・もみ合い・注目ゾーンの囲みに。Escで途中キャンセル">${on('rect') ? '✓ ' : ''}□ 四角</button>`
     + `<button type="button" id="dlCircleBtn_${scr}" data-dl-btn="circle" class="${cls(on('circle'))}" aria-pressed="${on('circle')}" onclick="dlToggleMode('${scr}','circle')${after}" title="ONの間は、ドラッグ(または2か所をクリック / タップ)で丸(枠線だけ)を作れます。対角の2点を結ぶ長方形にぴったり内接する円 / 楕円になります(縦横が違えば楕円。真円には揃えません)。2点が時刻と価格に結び付くので、動かしてもローソク足からズレません。Escで途中キャンセル">${on('circle') ? '✓ ' : ''}○ 丸</button>`
@@ -26310,13 +26318,13 @@ function dlUiInner(scr, style){
     + `<button type="button" id="dlBdotBtn_${scr}" data-dl-btn="bdot" class="${cls(on('bdot'))}" aria-pressed="${on('bdot')}" onclick="dlToggleMode('${scr}','bdot')${after}" title="青と赤の塗りつぶしの丸(真円)です。ONの間は、チャートをクリック(タップ)するだけで、選んだ色(青 / 赤)の丸がその場所に置かれます(続けて置けます)。大きさ・不透明度は「設定」タブの「お絵かき」で変えられ、置いた丸も、すべて同じになります。中心は時刻と価格に結び付くので、動かしてもローソク足からズレません。エイジ丸とは別のツールです">${on('bdot') ? '✓ ' : ''}● 青丸赤丸</button>`
     + `<button type="button" id="dlTriBullBtn_${scr}" data-dl-btn="tribull" class="${cls(on('tribull'))}" aria-pressed="${on('tribull')}" onclick="dlToggleMode('${scr}','tribull')${after}" title="強気の三角持ち合い(上が水平で、安値が切り上がる形)。ONの間に、1本目 = 上の水平な線、2本目 = 切り上がる安値の線を、ドラッグ(または2か所をクリック / タップ)で引きます。2本は1つの図として、選ぶ・動かす・消す・保存ができます。2本目は、右上がりで、水平な線より下から引いてください(合わない時は作りません)。Escで途中キャンセル(1本目を引いた後のEscは、三角をやり直します)">${on('tribull') ? '✓ ' : ''}△ 強気三角</button>`
     + `<button type="button" id="dlTriBearBtn_${scr}" data-dl-btn="tribear" class="${cls(on('tribear'))}" aria-pressed="${on('tribear')}" onclick="dlToggleMode('${scr}','tribear')${after}" title="弱気の三角持ち合い(下が水平で、高値が切り下がる形)。ONの間に、1本目 = 下の水平な線、2本目 = 切り下がる高値の線を、ドラッグ(または2か所をクリック / タップ)で引きます。2本は1つの図として、選ぶ・動かす・消す・保存ができます。2本目は、右下がりで、水平な線より上から引いてください(合わない時は作りません)。Escで途中キャンセル(1本目を引いた後のEscは、三角をやり直します)">${on('tribear') ? '✓ ' : ''}▽ 弱気三角</button>`
-    + `<button type="button" id="dlSelBtn_${scr}" data-dl-btn="select" class="${cls(on('select'))}" aria-pressed="${on('select')}" onclick="dlToggleMode('${scr}','select')${after}" title="ONの間は、線・四角・丸をクリック(タップ)で選べます。選んだものは、端点(四角・丸は角)をドラッグして直す / 本体をドラッグして動かす / 「削除」か Delete キーで消す、ができます。チャートの移動は、今までどおり">${on('select') ? '✓ ' : ''}${ov ? '☝ 選択' : '☝ 線を選ぶ'}</button>`
+    + `<button type="button" id="dlSelBtn_${scr}" data-dl-btn="select" class="${cls(on('select'))}" aria-pressed="${on('select')}" onclick="dlToggleMode('${scr}','select')${after}" title="ONの間は、線・四角・丸をクリック(タップ)で選べます。選んだものは、端点(四角・丸は角)をドラッグして直す / 本体をドラッグして動かす / 「削除」か Delete キーで消す、ができます。チャートの移動は、今までどおり。答え合わせ・予習では、チャートタブに保存された図(保存済みの図)も選んで、動かす・直す・消す(取り消しも)ができます。練習中に引いた線(判断記録)は、答え合わせの後も直せません">${on('select') ? '✓ ' : ''}${ov ? '☝ 選択' : '☝ 線を選ぶ'}</button>`
     + `<button type="button" id="dlDelBtn_${scr}" data-dl-btn="delete" class="${cls(false)}" onclick="dlDeleteSelected('${scr}')"${dis(!selOk)} title="選んでいる線を削除します">削除</button>`
     + `<button type="button" id="dlUndoBtn_${scr}" data-dl-btn="undo" class="${cls(false)}" onclick="dlUndo('${scr}')"${dis(!dl.undo[scr].length)} title="直前の線の操作(追加・削除・全消去)を戻します${review ? '。答え合わせの前に引いた線は戻せません' : ''}">${ov ? '取消' : '取り消し'}</button>`
     + `<button type="button" id="dlClearBtn_${scr}" data-dl-btn="clear" class="${cls(false)}" onclick="dlClear('${scr}')"${dis(!dlRemovableCount(scr))} title="${review ? '答え合わせの後に引いた線を、すべて消します(確認あり)。答え合わせの前に引いた線は残ります' : '描いた線をすべて消します(確認あり)'}">${review ? (ov ? '全消去(後の線)' : '全消去(答え合わせ後の線)') : '全消去'}</button>`
     + `<button type="button" id="dlShowBtn_${scr}" data-dl-btn="show" class="${cls(!dl.show[scr])}" aria-pressed="${!dl.show[scr]}" onclick="dlToggleShow('${scr}')" title="線の表示 / 非表示を切り替えます(線は消えません)">${dl.show[scr] ? (ov ? '隠す' : '線を隠す') : (ov ? '表示' : '線を表示')}</button>`
     + `<span style="display:inline-flex;gap:4px;align-items:center;">${dots}</span>`
-    + `<span data-dl-count style="font-size:11px;color:var(--sub);">${n}本</span>`;
+    + `<span data-dl-count style="font-size:11px;color:var(--sub);">${n}本</span>${dlSelKindHtml(scr)}`;
 }
 function dlUiHtml(scr, style){ const g = `<span id="dlGroup_${scr}${style==='tk' ? '_tk' : ''}" data-dl-scr="${scr}"${style ? ` data-dl-style="${style}"` : ''} style="display:inline-flex;align-items:center;gap:6px;flex-wrap:wrap;">${dlUiInner(scr, style)}</span>`; return style==='ov' ? `<div class="dl-overlay" id="dlGroupWrap_${scr}" title="お絵かき(直線): 時刻と価格に結び付く線を引きます。${scr==='replay' ? '練習中に引いた線は、答え合わせの後もそのまま残ります。この練習の画面の中だけに持ち、保存・Runには入りません' : '赤水平線・矢印とは別のものです'}">${g}</div>` : g; }
 function dlUiSync(){ document.querySelectorAll('[data-dl-scr]').forEach(el=>{ try{ el.innerHTML = dlUiInner(el.getAttribute('data-dl-scr'), el.getAttribute('data-dl-style') || ''); }catch(e){} }); }
@@ -29275,6 +29283,7 @@ function renderSettingsView(){
         </div>
         <canvas id="webAgeSizePreview" width="260" height="130" style="width:260px;height:130px;margin-top:8px;border:1px solid var(--line);border-radius:6px;background:#000;"></canvas>
         ${webBdotSettingsHtml()}
+        ${webAge1SettingsHtml()}
       </section>
       <section class="ws-sec" data-ws="practice">
         <h3>チャート練習</h3>
@@ -31980,7 +31989,7 @@ async function pmOpenPrep(date, o){
 }
 function pmPrepWindowRange(w){ return { left:Math.max(0, w.openIdx - 36), right:Math.min(w.candles.length - 1, w.openIdx + 300) }; } // 開始の3時間前 〜 練習が届く最後(開始足から300本先)
 function pmInWin(t, a, b){ return typeof t==='string' && t.slice(0,16) >= a && t.slice(0,16) <= b; }
-function pmDlKindLabel(it){ return it.k==='hline' ? '水平線' : it.k==='rect' ? '四角' : it.k==='circle' ? '円' : it.k==='age' ? 'エイジ丸' : it.k==='bdot' ? '青丸赤丸' : it.k==='tri' ? (it.tri==='bearish' ? '弱気三角' : '強気三角') : 'トレンドライン'; }
+function pmDlKindLabel(it){ return it.k==='hline' ? '水平線' : it.k==='rect' ? '四角' : it.k==='circle' ? '円' : it.k==='age' ? 'エイジ丸' : it.k==='age1' ? '1分エイジ丸' : it.k==='bdot' ? '青丸赤丸' : it.k==='tri' ? (it.tri==='bearish' ? '弱気三角' : '強気三角') : 'トレンドライン'; }
 function pmPrepInfo(date, market, w){ // 予習画面に出す教材の一覧(読むだけ。何も保存しない・書き換えない)
   const rg = pmPrepWindowRange(w), a = w.candles[rg.left], b = w.candles[rg.right], lo = a.date+' '+a.time, hi = b.date+' '+b.time;
   const arrows = state.chartArrows.filter(x=> x.date1 && pmInWin(x.date1+' '+x.time1, lo, hi)), htf = state.chartArrowsHTF.filter(x=> x.date1 && pmInWin(x.date1+' '+x.time1, lo, hi));
@@ -32588,6 +32597,462 @@ function m1PaneModelReplayInstall(){
   w.__v061 = true; w.__orig = o; window.m1PaneModelReplay = w;
 }
 m1PaneModelReplayInstall();
+/* ---- [v0.6.4 p3.js] ---- */
+/* ============================================================
+   [Web v0.6.4 P3] 1分足エイジ丸(k:'age1')+ 5分足への自動投影(表示専用)
+   ------------------------------------------------------------
+   - 保存 = 既存の dl.items(UI Preference chart_drawings_v1。別の保存先は無い)。item = { id, k:'age1', t1:'YYYY-MM-DD HH:MM'(1分足の時刻), p1(価格), t2:t1, p2:p1, c, ts [, ph, cur(練習の線のみ)] }
+       · 5分足のエイジ丸(k:'age')とは k で区別する。r は持たない(大きさは共通設定 = 設定タブ。5分足エイジ丸の設定 webPref.ageR には影響しない)
+       · 練習中の円は rs.drawLines(練習画面の中だけ・保存しない)。答え合わせの後に置いた円だけ、既存の仕組み(dlReconcileReview → dlMirrorOf)で正式保存へ複製される(別ID。5分足の線と同じ)
+       · Backup = chartDrawings(dl.items)に既存どおり入る。復元は dlNormItems(age1 の枝あり)を通る。旧Backup(age1なし)の復元は既存の仕様のまま
+       · 旧版(v0.6.3以前)が同じ保存領域(chart_drawings_v1)や Backup を読むと、k を知らないため dlNormItems が k を落とし、長さ0の線(5分足の上の小さな点)になる。旧版で保存し直すと age1 は失われる(運用上の注意)
+   - 1分足: 作成 = ツールONで1分足をクリック(最寄りの1分足の中心 + 価格)。選択・移動・削除・取り消し = 5分足の図と同じ仕組み(dl.sel / dl.undo / dlRemove / dlUndo)。5分足側は、dlPx が null を返すので、描画・当たり判定・編集の全経路から外れる
+   - 5分足への投影(dlProj1mDraw): 描画のたびに dl.items / rs.drawLines から導出するだけ(保存しない・当たり判定の配列を持たない・選択対象にしない)。
+       位置: 該当する5分足(t1 を5分の倍数へ切り下げた足)が「いま描いている足の中に、ちょうど存在する」時だけ描く。X = 足の中心 + (分 - 2)/5 × 足の間隔(分 = 0〜4)/ Y = 価格。足が無い(欠け・範囲外・未来のスロット)なら描かない(按分しない = 位置を作らない)
+       形: 白い外周円(半径 ro)+ 内側の塗りつぶし円(半径 ri。ドーナツではない)。内側の色 = 元の円の表示色。全体で1つのまとまりとして、不透明度は設定(dlA1Marker: 白と色が半透明のまま混ざらない)。
+       練習中(答え合わせの前)は、公開済みの1分足(rs.oneMin[rs.cursor1mIdx])までの円だけ。保存済みの円は、答え合わせの後(dlAnswerReviewItems)にだけ出す(練習中は、保存済み教材を一切出さない = 既存の仕様)
+   - 設定(UI Preference chart_age1m_pref_v1。Backupには入れない): 1分足エイジ丸の半径 / 投影の外周半径 / 投影の内側半径 / 投影の不透明度。独立した4つ。変えると、置いてある円もすべて即座に変わる(保存データには触れない)
+   ============================================================ */
+const DL_A1_PREF_KEY = 'chart_age1m_pref_v1';
+const DL_A1_R = { min:4, max:80, def:12 }, DL_A1_RO = { min:2, max:20, def:3 }, DL_A1_RI = { min:1, max:19, def:2 }, DL_A1_A = { min:10, max:100, def:85 };
+webPref.a1R = null; webPref.a1Ro = null; webPref.a1Ri = null; webPref.a1A = null;
+dl.proj = { chart:null, replay:null }; dl.a1 = null; dl.a1ed = null; dl.a1av = { chart:false, replay:false };
+function dlA1Clamp(v, o, d){ const n = Number(v); return (v == null || !isFinite(n)) ? d : Math.max(o.min, Math.min(o.max, Math.round(n))); }
+function dlAge1R(){ return dlA1Clamp(webPref.a1R, DL_A1_R, DL_A1_R.def); } // 1分足エイジ丸の半径(画面px)
+function dlAge1Ro(){ return dlA1Clamp(webPref.a1Ro, DL_A1_RO, DL_A1_RO.def); } // 5分足投影: 外周(白)の半径
+function dlAge1Ri(){ const ri = dlA1Clamp(webPref.a1Ri, DL_A1_RI, DL_A1_RI.def), ro = dlAge1Ro(); return Math.max(DL_A1_RI.min, Math.min(ri, ro - 1)); } // 内側(色)の半径。常に外周より小さい(白い外枠が必ず残る)
+function dlAge1Pct(){ return dlA1Clamp(webPref.a1A, DL_A1_A, DL_A1_A.def); }
+function dlAge1A(){ return dlAge1Pct() / 100; }
+async function dlAge1PrefLoad(){ // 保存先から1回だけ読む(無い・壊れている → 既定値)
+  try{ const r = await storageApi.get(DL_A1_PREF_KEY, false), o = r && r.value ? JSON.parse(r.value) : null, ok = (v, q)=> { const n = Number(v); return isFinite(n) && n >= q.min && n <= q.max ? Math.round(n) : null; };
+    webPref.a1R = o ? ok(o.r, DL_A1_R) : null; webPref.a1Ro = o ? ok(o.ro, DL_A1_RO) : null; webPref.a1Ri = o ? ok(o.ri, DL_A1_RI) : null; webPref.a1A = o ? ok(o.a, DL_A1_A) : null;
+  }catch(e){ webPref.a1R = webPref.a1Ro = webPref.a1Ri = webPref.a1A = null; }
+}
+function dlAge1PrefSave(){ return webPrefSave(DL_A1_PREF_KEY, { v:1, r:dlAge1R(), ro:dlAge1Ro(), ri:dlA1Clamp(webPref.a1Ri, DL_A1_RI, DL_A1_RI.def), a:dlAge1Pct() }); }
+(function age1PrefInstall(){
+  const o = window.webPrefLoad; if(typeof o === 'function' && !o.__a1){ const w = async function(){ const r = await o.apply(this, arguments); await dlAge1PrefLoad(); return r; }; w.__a1 = true; w.__orig = o; window.webPrefLoad = w; }
+})();
+
+/* ---- 表示してよい 1分エイジ丸(読むだけ) ---- */
+function dlA1FrontierKey(rs){ try{ if(rs && rs.use1m && rs.oneMin && rs.cursor1mIdx != null && rs.oneMin[rs.cursor1mIdx]) return m1Key(rs.oneMin[rs.cursor1mIdx]); }catch(e){} return null; } // 練習中に公開済みの、いちばん先の1分足(Causal Frontier)
+function dlA1KeyOk(scr, key){ // 練習中(答え合わせの前)は、公開済みの1分足の時刻まで。答え合わせの後・チャートタブは制限なし(見えている範囲で描く)
+  if(scr !== 'replay') return true;
+  const rs = replayState; if(!rs) return false;
+  if(replayAnswerRevealed(rs)) return true;
+  const fk = dlA1FrontierKey(rs); return !!fk && key <= fk;
+}
+function dlA1Items(scr){
+  try{
+    if(scr === 'chart'){ if(!dl.show.chart || !dl.loaded || (typeof caseReviewBlind === 'function' && caseReviewBlind()) || (typeof sldMkOn === 'function' && sldMkOn())) return []; return dl.items.filter(it=> it && it.k === 'age1' && dlItemOk(it)); }
+    if(scr === 'replay'){ const rs = replayState; if(!rs || !dl.show.replay) return []; dlSyncRs(); return dlAnswerReviewItems(rs).concat(dlList('replay')).filter(it=> it && it.k === 'age1' && dlItemOk(it) && dlA1KeyOk(scr, it.t1)); }
+  }catch(e){}
+  return [];
+}
+function dl1mItems(scr){ return dlA1Items(scr); }
+/* ---- 5分足への投影(表示専用) ---- */
+let dlA1Oc = null; // 投影の円を、1つのまとまりとして描くための作業用の小さなcanvas(使い回す)
+function dlA1Marker(ctx, x, y, ro, ri, col, al){ // 外周(白)+ 内側(色)を、全体で1つのまとまりとして 不透明度 al で重ねる(白と色が、半透明のまま混ざって内側が白っぽくならない。内側 = 色そのもの)
+  const dpr = (ctx.getTransform && ctx.getTransform().a) || 1, R = Math.ceil(ro) + 3, ox = Math.floor((x - R) * dpr) / dpr, oy = Math.floor((y - R) * dpr) / dpr;
+  const oc = dlA1Oc || (dlA1Oc = document.createElement('canvas')); oc.width = Math.ceil((x + R - ox) * dpr) + 2; oc.height = Math.ceil((y + R - oy) * dpr) + 2; // 大きさを変えると、中身は消える
+  const g = oc.getContext('2d'); g.setTransform(dpr, 0, 0, dpr, 0, 0);
+  g.fillStyle = '#FFFFFF'; g.beginPath(); g.arc(x - ox, y - oy, ro, 0, Math.PI * 2); g.fill();
+  g.fillStyle = col; g.beginPath(); g.arc(x - ox, y - oy, ri, 0, Math.PI * 2); g.fill();
+  ctx.save(); ctx.globalAlpha = al; ctx.drawImage(oc, ox, oy, oc.width / dpr, oc.height / dpr); ctx.restore();
+}
+function dlA1ProjPos(g, it){ // 位置を返す。足が無ければ null(位置を作らない)
+  const bk = m1ToM5Bucket(it.t1), idx = dlIndexOf(bk, g.arr); if(idx == null || !Number.isInteger(idx)) return null; // 該当する5分足が、いま描いている足の中にちょうど存在する時だけ(按分しない)
+  const bar = g.arr[idx]; if(!bar || bar._slot || !isFinite(bar.c)) return null; // 未来側のスロット(価格の無い足)には写さない
+  const minute = m1MinutesBetween(bk, it.t1); if(!(minute >= 0 && minute <= 4)) return null;
+  return { idx, minute, bk, x:g.idxToX(idx) + (minute - 2) / 5 * g.cw, y:g.priceToY(it.p1) };
+}
+function dlProj1mDraw(ctx, scr){
+  dl.proj[scr] = null;
+  if(!dl.show[scr]) return;
+  const g = dlGeom(scr); if(!g) return;
+  const items = dlA1Items(scr); if(!items.length){ dl.proj[scr] = []; return; }
+  const ro = dlAge1Ro(), ri = dlAge1Ri(), al = dlAge1A(), rec = [];
+  ctx.save(); ctx.beginPath(); ctx.rect(g.padL, g.padT, Math.max(0, g.xMax - g.padL), g.plotH); ctx.clip();
+  items.forEach(it=>{
+    const pos = dlA1ProjPos(g, it); if(!pos) return;
+    const col = dlAgeShowColor(it.c || '#FF9800');
+    dlA1Marker(ctx, pos.x, pos.y, ro, ri, col, al); // 白い外周(円)+ 内側(塗りつぶし。ドーナツではない)。全体で1つのまとまりとして、不透明度 al
+    rec.push({ id:it.id, t1:it.t1, p1:it.p1, bucket:pos.bk, minute:pos.minute, idx:pos.idx, x:pos.x, y:pos.y, ro, ri, alpha:al, color:col, visible: pos.x + ro >= g.padL && pos.x - ro <= g.xMax && pos.y + ro >= g.padT && pos.y - ro <= g.padT + g.plotH });
+  });
+  ctx.restore(); dl.proj[scr] = rec;
+}
+/* ---- 1分足ペイン上の幾何 ---- */
+function dl1mAvail(scr){ return (scr === 'chart' || scr === 'replay') && !!m1Pane.on[scr] && !!m1Pane.layout[scr] && !!m1Pane.cands[scr] && !!(m1Pane.drawn[scr] && m1Pane.drawn[scr].ok); }
+function dl1mAvailSync(scr){ // 1分足ペインの開閉・描画の成否に、ツール(ボタンと mode)を合わせる
+  if(scr !== 'chart' && scr !== 'replay') return;
+  const a = dl1mAvail(scr); if(dl.a1av[scr] === a) return;
+  dl.a1av[scr] = a;
+  if(!a){ if(dl.mode[scr] === 'age1') dl.mode[scr] = 'off'; if(dl.a1 && dl.a1.scr === scr) dl.a1 = null; if(dl.a1ed && dl.a1ed.scr === scr) dl.a1ed = null; }
+  try{ dlUiSync(); }catch(e){}
+}
+function dl1mGeom(scr){
+  const L = m1Pane.layout[scr], cs = m1Pane.cands[scr], d = m1Pane.drawn[scr], cv = M1_PANE_IDS[scr] ? document.getElementById(M1_PANE_IDS[scr].canvas) : null;
+  if(!L || !cs || !cs.length || !d || !d.ok || !cv) return null;
+  return { scr, cv, L, cs, n:cs.length };
+}
+function dl1mXY(g, ev){ const r = g.cv.getBoundingClientRect(); return { x:ev.clientX - r.left, y:ev.clientY - r.top }; }
+function dl1mPointAt(g, x, y){ // pixel → { t:1分足の時刻, p:価格, idx }。x は最寄りの1分足の中心へ吸着(実在する1分足の上だけ)
+  const L = g.L, idx = Math.round((x - L.padL) / L.cw + L.left - 0.5 - (L.off || 0));
+  if(idx < L.left || idx > Math.min(L.right, g.n - 1) || !g.cs[idx]) return null;
+  const f = Math.max(0, Math.min(1, (y - L.padT) / L.plotH));
+  return { t:m1KeyMin(m1Key(g.cs[idx])), p:L.maxP - f * (L.maxP - L.minP), idx };
+}
+function dl1mPx(scr, L, cs, it){
+  const i = dlIndexOfM1(it.t1, cs, scr === 'chart'); if(i == null) return null;
+  return { idx:i, x:L.idxToX(i), y:L.priceToY(it.p1), r:dlAge1R() };
+}
+function dl1mIsSel(scr, it){ return dl.sel === it.id && (dl.selScr === scr || (scr === 'replay' && dl.selScr === 'review')); }
+function dl1mDraw(ctx, screen, cs, lay){ // m1PaneRender から呼ぶ。描いた円の記録を返す(表示専用。テストが座標を読む)
+  const rec = [], items = dl1mItems(screen); if(!items.length || !cs || !cs.length || !lay) return rec;
+  const practice = screen === 'replay' ? dlList('replay') : null;
+  ctx.save(); ctx.beginPath(); ctx.rect(lay.padL, lay.padT, Math.max(0, lay.axisX - lay.padL), lay.plotH); ctx.clip(); ctx.lineCap = 'round';
+  items.forEach(it=>{
+    const q = dl1mPx(screen, lay, cs, it); if(!q) return;
+    const sel = dl1mIsSel(screen, it), col = dlAgeShowColor(it.c || '#FF9800');
+    if(sel){ ctx.setLineDash([]); ctx.strokeStyle = 'rgba(255,255,255,0.35)'; ctx.lineWidth = 6; ctx.beginPath(); ctx.arc(q.x, q.y, q.r, 0, Math.PI * 2); ctx.stroke(); }
+    ctx.strokeStyle = col; ctx.lineWidth = sel ? 2.4 : 1.6; ctx.setLineDash(it.ph === 'ANSWER_REVIEW' ? [7, 4] : []); ctx.beginPath(); ctx.arc(q.x, q.y, q.r, 0, Math.PI * 2); ctx.stroke(); ctx.setLineDash([]);
+    if(sel){ ctx.fillStyle = col; ctx.beginPath(); ctx.arc(q.x, q.y, 4.5, 0, Math.PI * 2); ctx.fill(); ctx.strokeStyle = '#fff'; ctx.lineWidth = 1; ctx.stroke(); }
+    rec.push({ id:it.id, t1:it.t1, p1:it.p1, x:q.x, y:q.y, r:q.r, idx:q.idx, selected:sel, saved: !(practice && practice.includes(it)), color:col, visible: q.x + q.r >= lay.padL && q.x - q.r <= lay.axisX && q.y + q.r >= lay.padT && q.y - q.r <= lay.padT + lay.plotH });
+  });
+  ctx.restore(); return rec;
+}
+/* ---- 1分足ペインの操作(置く / 選ぶ / 動かす / 消す / 取り消す) ----
+   ・置く: ツール(age1)ON → 1分足を押して離す = 押した場所(最寄りの1分足の中心 + 価格)に、共通の大きさで置く。続けて置ける。ツールがONの間は、パンしない(5分足のエイジ丸と同じ)
+   ・選ぶ: 選択モード(select)で、円周の近く(12px)を動かさずに押して離す。パン(ドラッグ)は従来どおり
+   ・動かす: 選んでいる円の中心か円周(10px)をつかんで動かす = 円全体の移動(時刻は1分足へ吸着 / 価格は自由)。Escで元に戻す
+   ・消す / 取り消す: 既存の dlRemove / dlUndo(5分足の図と同じ履歴) */
+function dl1mDown(screen, ev){ // true = 1分エイジ丸の操作として使った(パンには渡さない)
+  if(screen !== 'chart' && screen !== 'replay') return false;
+  dlSyncRs();
+  const m = dlModeOf(screen); if((m !== 'age1' && m !== 'select') || !dlActive(screen)) return false;
+  const g = dl1mGeom(screen); if(!g) return false;
+  const c = dl1mXY(g, ev);
+  if(m === 'age1'){ dl.a1 = { scr:screen, kind:'place', x:c.x, y:c.y, p:dl1mPointAt(g, c.x, c.y) }; return true; }
+  const ed = dl1mEditStart(screen, g, c);
+  if(ed){ dl.a1ed = ed; dl.a1 = null; return true; }
+  dl.a1 = { scr:screen, kind:'sel', x:c.x, y:c.y }; return false; // 選択モード: パンは今までどおり。動かさずに離した時だけ「選択」
+}
+function dl1mPick(screen, g, x, y){ // 円周からの距離が12px以内で、いちばん近い円。編集できない円(練習中の判断記録)は、保存済み・編集できる円より後回し(重なっていても、保存済みの円を選べる)
+  let best = null, bd = 12, locked = null, ld = 12;
+  dl1mItems(screen).forEach(it=>{ const q = dl1mPx(screen, g.L, g.cs, it); if(!q) return; const d = Math.abs(Math.hypot(x - q.x, y - q.y) - q.r);
+    if(dlLocked(screen, it)){ if(d <= ld){ ld = d; locked = it; } } else if(d <= bd){ bd = d; best = it; } });
+  return best || locked;
+}
+function dl1mSelScr(screen, it){ return (screen === 'replay' && !dlList('replay').includes(it)) ? 'review' : screen; } // 保存済み教材(dl.items の実体)= 'review' / 練習の線・チャートタブの線 = その画面
+function dl1mEditList(ed){ return ed.rv ? (typeof dlRvList === 'function' ? dlRvList() : []) : dlList(ed.scr); }
+function dl1mEditStart(screen, g, c){
+  if(!dl.sel) return null;
+  const sc = dl.selScr; if(sc !== screen && !(screen === 'replay' && sc === 'review')) return null;
+  const it = dl1mItems(screen).find(x=> x.id === dl.sel); if(!it || dlLocked(screen, it)) return null; // 練習中の判断記録(答え合わせの後も)は、つかめない
+  const q = dl1mPx(screen, g.L, g.cs, it); if(!q) return null;
+  const dc = Math.hypot(c.x - q.x, c.y - q.y); if(!(dc <= DL_GRAB_PX || Math.abs(dc - q.r) <= DL_BODY_PX)) return null;
+  return { scr:screen, id:it.id, rv:(sc === 'review'), x0:c.x, y0:c.y, i0:Math.round(q.idx), orig:{ t1:it.t1, p1:it.p1, t2:it.t2, p2:it.p2 }, moved:false };
+}
+function dl1mEditApply(ed, c){
+  const g = dl1mGeom(ed.scr); if(!g) return false;
+  const it = dl1mEditList(ed).find(x=> x.id === ed.id); if(!it) return false;
+  const L = g.L, ni = Math.max(0, Math.min(g.n - 1, ed.i0 + Math.round((c.x - ed.x0) / L.cw))), cd = g.cs[ni]; if(!cd) return false;
+  const dP = -((c.y - ed.y0) / L.plotH) * (L.maxP - L.minP), k = m1KeyMin(m1Key(cd));
+  it.t1 = k; it.t2 = k; it.p1 = ed.orig.p1 + dP; it.p2 = it.p1;
+  return true;
+}
+function dl1mEditCancel(){ const ed = dl.a1ed; if(!ed) return false; dl.a1ed = null; const it = dl1mEditList(ed).find(x=> x.id === ed.id); if(it) Object.assign(it, ed.orig); dlRedraw(ed.scr); return true; }
+function dl1mEditEnd(ev){
+  const ed = dl.a1ed; dl.a1ed = null; if(!ed) return;
+  const g = dl1mGeom(ed.scr), it = dl1mEditList(ed).find(x=> x.id === ed.id);
+  if(it && g){
+    dl1mEditApply(ed, dl1mXY(g, ev));
+    if(it.t1 !== ed.orig.t1 || it.p1 !== ed.orig.p1){
+      dlPushUndo(ed.scr, { t:(ed.rv ? 'rvedit' : 'edit'), id:it.id, before:ed.orig });
+      if(ed.rv) dlRvAfterChange(); else dlAfterChange(ed.scr);
+      return;
+    }
+  }
+  dlRedraw(ed.scr);
+}
+document.addEventListener('mousemove', ev=>{
+  const ed = dl.a1ed; if(!ed) return;
+  const g = dl1mGeom(ed.scr); if(!g) return;
+  const c = dl1mXY(g, ev); if(Math.hypot(c.x - ed.x0, c.y - ed.y0) >= 2) ed.moved = true;
+  dl1mEditApply(ed, c); dlRedraw(ed.scr);
+});
+document.addEventListener('mouseup', ev=>{
+  if(dl.a1ed){ dl1mEditEnd(ev); return; }
+  const a = dl.a1; if(!a) return; dl.a1 = null;
+  const scr = a.scr, g = dl1mGeom(scr); if(!g) return;
+  if(a.kind === 'place'){
+    if(!a.p || dlModeOf(scr) !== 'age1' || !dlActive(scr) || !dlA1KeyOk(scr, a.p.t)) return; // 公開済みの1分足の上にだけ置く(練習中は、公開済みの時刻まで)
+    dlAdd(scr, { t:a.p.t, p:a.p.p }, { t:a.p.t, p:a.p.p }, 'age1'); return;
+  }
+  if(a.kind === 'sel'){
+    const c = dl1mXY(g, ev); if(Math.hypot(c.x - a.x, c.y - a.y) >= 5) return; // ドラッグ(パン)の後は、選択に使わない
+    if(dlModeOf(scr) !== 'select' || !dlActive(scr)) return;
+    const hit = dl1mPick(scr, g, c.x, c.y);
+    dl.sel = hit ? hit.id : null; dl.selScr = hit ? dl1mSelScr(scr, hit) : null; dlRedraw(scr); dlUiSync();
+  }
+});
+window.addEventListener('blur', ()=>{ try{ dl1mEditCancel(); dl.a1 = null; }catch(e){} }); // ウィンドウを離れた = 途中の操作は取り消す(元に戻す)
+
+/* ---- 設定タブ「お絵かき」: 1分足エイジ丸(4つの設定。独立) ---- */
+function webAge1PreviewDraw(){ // 実際の大きさ・不透明度のプレビュー: 左 = 1分足側の円(細い足の上)/ 右 = 5分足側の投影円(分0・2・4の位置。色違い)
+  const cv = document.getElementById('webAge1Preview'); if(!cv) return;
+  const ctx = cv.getContext('2d'), W = cv.width, H = cv.height, r = dlAge1R(), ro = dlAge1Ro(), ri = dlAge1Ri(), al = dlAge1A();
+  ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.clearRect(0, 0, W, H); ctx.fillStyle = '#000'; ctx.fillRect(0, 0, W, H);
+  const bars = (x0, x1, step, bw, seed)=>{ for(let x = x0, i = 0; x < x1; x += step, i++){ const up = (i + seed) % 3 !== 1, o = H/2 + Math.sin((i + seed) * 0.7) * 14, c = o + (up ? -8 : 8), hi = Math.min(o, c) - 6, lo = Math.max(o, c) + 6; ctx.strokeStyle = ctx.fillStyle = up ? '#26a69a' : '#DC143C'; ctx.lineWidth = 1; ctx.beginPath(); ctx.moveTo(x, hi); ctx.lineTo(x, lo); ctx.stroke(); ctx.fillRect(x - bw/2, Math.min(o, c), bw, Math.max(2, Math.abs(c - o))); } };
+  const half = Math.floor(W / 2);
+  bars(8, half - 6, 7, 4, 0); bars(half + 22, W - 10, 28, 14, 1);
+  ctx.save(); ctx.beginPath(); ctx.rect(0, 0, half - 2, H); ctx.clip(); ctx.strokeStyle = dlAgeShowColor('#FF9800'); ctx.lineWidth = 1.6; ctx.beginPath(); ctx.arc(half / 2, H / 2, Math.min(r, H / 2 - 2), 0, Math.PI * 2); ctx.stroke(); ctx.restore();
+  ctx.strokeStyle = 'rgba(255,255,255,0.25)'; ctx.setLineDash([3, 3]); ctx.beginPath(); ctx.moveTo(half, 0); ctx.lineTo(half, H); ctx.stroke(); ctx.setLineDash([]);
+  ctx.fillStyle = 'rgba(255,255,255,0.55)'; ctx.font = '10px sans-serif'; ctx.fillText('1分足', 6, 12); ctx.fillText('5分足への投影', half + 6, 12);
+  const cw = 28, bx = half + 22 + 28; // 2本目の足の中心
+  [[0, '#FF9800'], [2, '#FF1493'], [4, '#9ACD32']].forEach(([m, hex])=>{ const x = bx + (m - 2) / 5 * cw, y = H / 2 + (m - 2) * 7; dlA1Marker(ctx, x, y, ro, ri, dlAgeShowColor(hex), al); });
+}
+function webAge1Set(which, v){ // 共通設定を変える: UI Preferenceへ保存 + 描画し直すだけ(保存した円のデータには触れない)
+  const n = Number(v); if(!isFinite(n)) return;
+  if(which === 'r') webPref.a1R = dlA1Clamp(n, DL_A1_R, DL_A1_R.def);
+  else if(which === 'ro') webPref.a1Ro = dlA1Clamp(n, DL_A1_RO, DL_A1_RO.def);
+  else if(which === 'ri') webPref.a1Ri = dlA1Clamp(n, DL_A1_RI, DL_A1_RI.def);
+  else if(which === 'a') webPref.a1A = dlA1Clamp(n, DL_A1_A, DL_A1_A.def);
+  dlAge1PrefSave(); webAge1UiSync(); webAge1PreviewDraw(); try{ dlRedraw('chart'); dlRedraw('replay'); }catch(e){}
+}
+function webAge1Reset(){ webPref.a1R = null; webPref.a1Ro = null; webPref.a1Ri = null; webPref.a1A = null; dlAge1PrefSave(); webAge1UiSync(); webAge1PreviewDraw(); try{ dlRedraw('chart'); dlRedraw('replay'); }catch(e){} }
+const DL_A1_LABELS = { r:'半径', ro:'外周(白)の半径', ri:'内側(色)の半径', a:'不透明度' };
+function dlA1Val(which){ return which === 'r' ? dlAge1R() : which === 'ro' ? dlAge1Ro() : which === 'ri' ? dlAge1Ri() : dlAge1Pct(); }
+function dlA1Text(which){ return DL_A1_LABELS[which] + ' ' + dlA1Val(which) + (which === 'a' ? '%' : 'px'); }
+function webAge1UiSync(){ // 4つの表示(文字・スライダ)を、いまの値に合わせる。内側のスライダの上限は、いつも「外周 - 1」
+  ['r', 'ro', 'ri', 'a'].forEach(w=>{ const id = 'webAge1' + w.charAt(0).toUpperCase() + w.slice(1), l = document.getElementById(id + 'Val'), r = document.getElementById(id + 'Range'); if(l) l.textContent = dlA1Text(w); if(r && String(r.value) !== String(dlA1Val(w))) r.value = dlA1Val(w); });
+  const ri = document.getElementById('webAge1RiRange'); if(ri) ri.max = String(Math.min(DL_A1_RI.max, dlAge1Ro() - 1));
+}
+function webAge1Row(which, aria, o, w){
+  const id = 'webAge1' + which.charAt(0).toUpperCase() + which.slice(1), mx = which === 'ri' ? Math.min(o.max, dlAge1Ro() - 1) : o.max;
+  return `<div class="ws-row" style="align-items:center;gap:10px;flex-wrap:wrap;margin-top:6px;"><input type="range" id="${id}Range" min="${o.min}" max="${mx}" step="1" value="${dlA1Val(which)}" oninput="webAge1Set('${which}',this.value)" aria-label="${aria}" style="width:220px;"><span id="${id}Val" style="font-family:'JetBrains Mono','SF Mono',Consolas,monospace;min-width:${w}px;">${dlA1Text(which)}</span></div>`;
+}
+function webAge1SettingsHtml(){
+  return `<div class="ws-note" style="margin:14px 0 6px;" id="webAge1Note">1分足エイジ丸(1分足ペインに置く円)の設定です。5分足エイジ丸の設定とは別です。変えると、置いてある円も、すべて同じになります(保存した円のデータは書き換えません)。置いた円は、5分足に「外側が白・中が色」の小さな丸として自動で表示されます(5分足の中の何分目かが、横の位置で分かります。表示だけで、5分足では選べません)。内側の半径は、いつも外周より小さくなります(白い外枠が残ります)。<br>【旧版との互換】v0.6.3 以前のアプリで、同じお絵かきのデータ(保存領域・Backup)を開くと、1分エイジ丸は5分足の上の小さな点になります。そのアプリで保存し直すと、1分エイジ丸は失われます(v0.6.4 で開いて保存し直す分には失われません)。</div>
+        ${webAge1Row('r', '1分足エイジ丸の大きさ(半径 px)', DL_A1_R, 92)}
+        ${webAge1Row('ro', '5分足への投影: 外周(白)の半径 px', DL_A1_RO, 190)}
+        ${webAge1Row('ri', '5分足への投影: 内側(色)の半径 px', DL_A1_RI, 190)}
+        ${webAge1Row('a', '5分足への投影: 不透明度(%)', DL_A1_A, 140)}
+        <div class="ws-row" style="margin-top:6px;"><button class="btn ghost sm" onclick="webAge1Reset()" title="初期値(1分足エイジ丸 半径 ${DL_A1_R.def}px / 投影 外周 ${DL_A1_RO.def}px・内側 ${DL_A1_RI.def}px・不透明度 ${DL_A1_A.def}%)に戻します">初期値に戻す</button></div>
+        <canvas id="webAge1Preview" width="320" height="110" style="width:320px;height:110px;margin-top:8px;border:1px solid var(--line);border-radius:6px;background:#000;"></canvas>`;
+}
+
+/* ---- [v0.6.4 p2.js] ---- */
+/* ============================================================
+   [Web v0.6.4 P2] 予習・答え合わせ: 保存済みのお絵かきを、選ぶ / 動かす / 端点を直す / 消す / 取り消す
+   ------------------------------------------------------------
+   - 対象 = 練習の画面に、いま読み取り専用で描かれている保存済みの図(dlAnswerReviewItems の結果から、練習の線として扱っている複製 rs._fmap を除いたもの)= dlRvList()。
+       · dl.items の実体そのもの(複製ではない): 編集は、そのまま正式データ(UI Preference chart_drawings_v1 / Backup の chartDrawings)に入り、ID・色・作成時刻は変わらない。チャートタブに戻れば、同じ図が直った位置にある
+       · 範囲は、答え合わせの表示と同じ(練習日〜翌日に両端がある図 / 表示している足の中に端点がある図)= 他の日付の図には触れない。端点が見えない図は、位置を推測しないので、描かれず、編集もできない
+       · 答え合わせ後・予習(rs.answerRevealed)だけ。練習中(TRAINING)は何も出さない = 保存済みの図を、選ぶことも直すこともできない(未来情報を出さない)
+   - 操作: 選択モード(select)で、円周・線の近くを動かさずに押して離す = 選択。選んでいる図の端点 / 本体をドラッグ = 直す。Delete / 「削除」= 消す。「取り消し」/ Esc(直している途中)= 戻す。
+   - 選び方(dlPick): 近い順。ただし、練習中に引いた判断記録(答え合わせの後も編集不可 = dlLocked)は、保存済みの図・編集できる線より後回し(重なっていても、保存済みの図を選べる)。判断記録は、近くに他が無ければ、従来どおり選べる(情報の確認だけ。直す・消すは従来どおり不可)
+   - 取り消し: 練習の画面の取り消し履歴(dl.undo.replay。この練習の画面の中だけ)に、t:'rvedit'(直す前の形)/ t:'rvremove'(外した図そのもの + 位置)として積む。戻すと、同じオブジェクト(同じID・同じ内容)が元の位置に戻る
+   - 「全消去」: 変更しない(練習の線の全消去のまま。保存済みの図は対象外)
+   ============================================================ */
+function dlSelDraw(img2, scr, it){ return (!img2 && dl.sel === it.id && dl.selScr === scr) || (img2 === 'review' && dl.sel === it.id && dl.selScr === 'review'); } // 描く時に「選んでいる図」か(答え合わせの描画 = img2 'review' は、保存済みの図を選んでいる時だけ)
+function dlRvList(){ // 保存済みの図で、いま練習の画面に描かれているもの(dl.items の実体)
+  const rs = replayState; if(!rs || !replayAnswerRevealed(rs) || !dl.show.replay) return [];
+  return dlAnswerReviewItems(rs);
+}
+function dlPick(scr, x, y){ // クリック位置に近い図 → { id, scr }。scr = 'review' なら保存済みの図
+  if(scr !== 'replay'){ const h = dlHit(scr, x, y); return h ? { id:h.id, scr } : null; }
+  const g = dlGeom(scr); if(!g) return null;
+  let best = null, bd = 12, locked = null, ld = 12; // 12px = dlHit と同じ許容
+  dlList('replay').forEach(it=>{ const q = dlPx(g, it); if(!q) return; const d = dlItemDist(it, q, x, y);
+    if(dlLocked('replay', it)){ if(d <= ld){ ld = d; locked = { id:it.id, scr:'replay' }; } } else if(d <= bd){ bd = d; best = { id:it.id, scr:'replay' }; } });
+  dlRvList().forEach(it=>{ const q = dlPx(g, it); if(!q) return; const d = dlItemDist(it, q, x, y); if(d <= bd){ bd = d; best = { id:it.id, scr:'review' }; } }); // 同じ距離なら、保存済みの図を選ぶ
+  return best || locked;
+}
+function dlPickToast(pk){ const rs = replayState; if(pk && pk.scr === 'review' && rs && !rs._rvToast){ rs._rvToast = true; try{ showToast('保存済みのお絵かきを選びました(動かす・消すと、チャートタブの図も変わります。取り消しで戻せます)'); }catch(e){} } }
+function dlSelKindHtml(scr){ // 選んでいる図の種類(保存済みの図 / 練習中の判断記録)を、ツールバーに出す
+  if(scr !== 'replay' || !dl.sel || !replayState) return '';
+  if(dl.selScr === 'review') return `<span data-dl-selkind="saved" style="font-size:11px;color:#7CD568;">選択中: 保存済みの図(チャートタブにも反映)</span>`;
+  if(dl.selScr === 'replay'){ const it = dlList('replay').find(x=> x.id === dl.sel); if(it && dlLocked('replay', it)) return `<span data-dl-selkind="locked" style="font-size:11px;color:#FFB347;">選択中: 練習中の判断記録(変更不可)</span>`; }
+  return '';
+}
+function dlRvAfterChange(){ dlSave(); dlRedraw('replay'); dlUiSync(); } // 保存済みの図を直した後: 正式な保存先へ書いて、練習の画面を描き直す(練習の線の同期 = dlReconcileReview は通さない)
+function dlRvRemove(id){
+  const it = dlRvList().find(x=> x.id === id); if(!it) return false;
+  const i = dl.items.indexOf(it); if(i < 0) return false;
+  dl.items.splice(i, 1); dlPushUndo('replay', { t:'rvremove', item:it, idx:i });
+  if(dl.sel === id){ dl.sel = null; dl.selScr = null; }
+  dlRvAfterChange(); return true;
+}
+function dlRvUndo(op){ // 取り消し: 同じオブジェクト(同じID・同じ内容)を戻す
+  if(op.t === 'rvremove'){ if(!dl.items.some(x=> x.id === op.item.id)) dl.items.splice(Math.min(op.idx, dl.items.length), 0, op.item); }
+  else if(op.t === 'rvedit'){ const it = dl.items.find(x=> x.id === op.id); if(it) Object.assign(it, op.before); }
+  dlRvAfterChange(); return true;
+}
+
+/* ---- [v0.6.4 p1.js] ---- */
+/* ============================================================
+   [Web v0.6.4 P1] 答え合わせの画面の 5分足 ⇄ 1分足 の双方向hover(表示専用)
+   ------------------------------------------------------------
+   - 対象: ① チャート練習(replay)= 予習 + 答え合わせ後(練習中・回答前は出さない)/ ② チャート問題集(quiz)= 答え合わせの後 / ③ 損切り問題集(sld)= 答え合わせ(review)の後。
+           チャートタブは、従来どおり(m1Hl / chartSync)= 触らない。
+   - 見た目は、予習(v0.6.2 pmPrepHl)と同じ(橙の縦帯・縦線・時刻ラベル・画面外の ◀ ▶・欠損「(n/5本)」「(1分足なし)」「(5分足なし)」)。描く関数は1つ(pmHlPaint1m / pmHlPaint5m)= 予習も、ここを通る。
+   - 未来情報: 新しい防止線は作らない。いま画面に出ている足(replay = rs._lastDrawnCandles / quiz = quizDrillDisplayLimit() / sld = d._shown と 1分足ペインの cands)の内側だけで描く。
+   - 表示専用: Replayの位置・Run・保存・お絵かき・Entry/決済/PnL・Backup には、何も書かない。見る位置・拡大率も動かさない。
+   - PC = hover。Touch = 「動かさずに離したタップ」で、その足をピン留め(replayの5分足・1分足だけ。問題集のTouchは対象外 = D2)。
+       タップは、お絵かきの道具(選択以外)/ 図の選択・選択解除 / 経済指標アイコン / パン・ピンチ に譲る。ピンは、1分足ペインの開閉・画面の切替・日付の切替・練習の開始・答え合わせ前に戻る時に、消える。 */
+var pmHlRecQ = { quiz:{ k1:null, drawn1:null, drawn5:null }, sld:{ k1:null, drawn1:null, drawn5:null } }; // 問題集の記録(replay は、従来の pmPrepHl)
+function pmHlRec(scr){ return scr === 'replay' ? pmPrepHl : pmHlRecQ[scr]; }
+function pmHlTouch(){ return typeof tkIsMobile === 'function' && tkIsMobile(); }
+function pmHlPc(){ return !pmHlTouch(); }
+// ---- 描く(画面に依らない部分)----
+function pmHlPaint1m(rec, ctx, cs, L, lastReal, plotBottom, bk){ // 5分足hover → 1分足ペイン。bk = hover中の5分足の開始時刻
+  rec.drawn1 = null;
+  if(!bk || !cs || !L) return;
+  const keys = [0, 1, 2, 3, 4].map(n=> replayAnalysisKeyMinusMin(bk, -n)), found = []; // その5分足の5分間(bk〜bk+4分)。1分足が無い分は、found に入らない = 強調しない(補間しない)
+  keys.forEach(k=> { const i = m1PaneExactIdx(cs, k); if(i != null) found.push(i); });
+  const hhmm = k=> k.slice(11, 16), col = '#FFB347', xMax = L.axisX, range = hhmm(keys[0]) + '〜' + hhmm(keys[4]);
+  const label = '5分 ' + hhmm(bk) + ' → 1分足 ' + range + (found.length < 5 ? '(' + found.length + '/5本)' : '');
+  const vis = found.filter(i=> i >= L.left && i <= lastReal);
+  ctx.save(); ctx.beginPath(); ctx.rect(L.padL, L.padT, Math.max(0, xMax - L.padL), L.plotH); ctx.clip(); ctx.font = 'bold 11px sans-serif'; ctx.textBaseline = 'middle';
+  const putLabel = (txt, lx)=> { const tw = ctx.measureText(txt).width; ctx.fillStyle = 'rgba(0,0,0,0.55)'; ctx.fillRect(lx - 3, L.padT + 3 + PM_PREP_HL_ROW, tw + 6, 16); ctx.fillStyle = col; ctx.fillText(txt, lx, L.padT + 11 + PM_PREP_HL_ROW); return tw; };
+  if(vis.length){
+    const runs = []; let a = vis[0], prev = vis[0]; // 連続した足ごとに1つの帯(足の無い分の隙間には、帯を伸ばさない)
+    vis.slice(1).forEach(i=> { if(i === prev + 1) prev = i; else { runs.push([a, prev]); a = prev = i; } }); runs.push([a, prev]);
+    runs.forEach(([i0, i1])=> { const x0 = L.idxToX(i0) - L.cw/2, x1 = L.idxToX(i1) + L.cw/2; ctx.fillStyle = 'rgba(255,179,71,0.16)'; ctx.fillRect(x0, L.padT, x1 - x0, L.plotH); ctx.strokeStyle = 'rgba(255,179,71,0.95)'; ctx.lineWidth = 1; ctx.setLineDash([]); ctx.beginPath(); ctx.moveTo(x0, L.padT); ctx.lineTo(x0, plotBottom); ctx.moveTo(x1, L.padT); ctx.lineTo(x1, plotBottom); ctx.stroke(); });
+    const xa = L.idxToX(vis[0]) - L.cw/2, xb = L.idxToX(vis[vis.length - 1]) + L.cw/2, tw = ctx.measureText(label).width;
+    putLabel(label, (xb + 6 + tw <= xMax) ? xb + 6 : Math.max(L.padL + 2, xa - 6 - tw));
+    rec.drawn1 = { bk, keys, idx:found, visible:true, runs, x0:xa, x1:xb, label };
+  } else {
+    const side = !found.length ? 'none' : (found[0] < L.left ? 'left' : 'right'), txt = side === 'left' ? '◀ ' + label : side === 'right' ? label + ' ▶' : label + '(1分足なし)', tw = ctx.measureText(txt).width;
+    putLabel(txt, side === 'right' ? xMax - tw - 6 : L.padL + 6);
+    rec.drawn1 = { bk, keys, idx:found, visible:false, side, label:txt };
+  }
+  ctx.restore();
+}
+function pmHlPaint5m(rec, canvas, D, key, xMax, find){ // 1分足hover → 5分足。find(bk) = { i:5分足の並びの位置, exact:その5分足が、いま画面に出ている実在の足か }
+  rec.drawn5 = null;
+  const bk = m1ToM5Bucket(key), f = find(bk), i = f.i, exact = !!f.exact; // 価格の無い未来側のスロット・まだ出してはいけない足は「5分足なし」
+  const ctx = canvas.getContext('2d'), top = D.padT, h = D.plotH, hhmm = k=> k.slice(11, 16), col = '#FFB347', label = '1分 ' + hhmm(key) + ' → 5分足 ' + hhmm(bk);
+  ctx.save(); ctx.beginPath(); ctx.rect(D.padL, top, Math.max(0, xMax - D.padL), h); ctx.clip(); ctx.font = 'bold 11px sans-serif'; ctx.textBaseline = 'middle';
+  if(exact && i >= D.left && i <= D.right){
+    const x0 = D.idxToX(i) - D.cw / 2, off = m1MinutesBetween(bk, key), x = x0 + D.cw * (off + 0.5) / 5;
+    ctx.fillStyle = 'rgba(255,179,71,0.16)'; ctx.fillRect(x0, top, D.cw, h);
+    ctx.strokeStyle = 'rgba(255,179,71,0.95)'; ctx.lineWidth = 1; ctx.setLineDash([]); ctx.beginPath(); ctx.moveTo(x, top); ctx.lineTo(x, top + h); ctx.stroke();
+    const tw = ctx.measureText(label).width, lx = (x0 + D.cw + 6 + tw <= xMax) ? x0 + D.cw + 6 : Math.max(D.padL + 2, x0 - 6 - tw);
+    ctx.fillStyle = 'rgba(0,0,0,0.55)'; ctx.fillRect(lx - 3, top + 3 + PM_PREP_HL_ROW, tw + 6, 16); ctx.fillStyle = col; ctx.fillText(label, lx, top + 11 + PM_PREP_HL_ROW);
+    rec.drawn5 = { key, bk, idx:i, visible:true, x0, w:D.cw, x, label };
+  } else {
+    const side = (!exact) ? 'none' : (i < D.left ? 'left' : 'right'), txt = side === 'left' ? '◀ ' + label : side === 'right' ? label + ' ▶' : label + '(5分足なし)', tw = ctx.measureText(txt).width;
+    const lx = side === 'right' ? xMax - tw - 6 : D.padL + 6; ctx.fillStyle = 'rgba(0,0,0,0.55)'; ctx.fillRect(lx - 3, top + 3 + PM_PREP_HL_ROW, tw + 6, 16); ctx.fillStyle = col; ctx.fillText(txt, lx, top + 11 + PM_PREP_HL_ROW);
+    rec.drawn5 = { key, bk, idx:exact ? i : -1, visible:false, side, label:txt };
+  }
+  ctx.restore();
+}
+// ---- 画面ごとのアダプタ(quiz / sld)。replay は、従来の pmPrepHl* ----
+function pmHlQuizOk(){ // チャート問題集: 答え合わせの後(出題中・「出題時のチャートを見返す」は出さない)+ 1分足ペインON + PC
+  const q = (typeof quizState !== 'undefined') ? quizState : null; if(!q || q.loading || q.finished || !m1Pane.on.quiz || !pmHlPc()) return false;
+  if(q.type === 'position') return q.dayPhase === 'recap';
+  return !!q.answered && !q.showQuestionChart;
+}
+function pmHlSldOk(){ // 損切り問題集: 答え合わせ(review)の後 + 1分足ペインON + PC
+  const d = (typeof sldUi !== 'undefined' && sldUi) ? sldUi.drill : null, c = d && d.cur;
+  return !!d && !!c && d.phase === 'review' && !!c.reviewBars && !c.fb && !!m1Pane.on.sld && pmHlPc();
+}
+function pmHlOk(scr){ return scr === 'quiz' ? pmHlQuizOk() : scr === 'sld' ? pmHlSldOk() : false; }
+function pmHlBucket5(scr){ // いま、5分足をhoverしている足の開始時刻 'YYYY-MM-DD HH:MM'(hoverしていない / パン中 / 画面の外 / まだ出してはいけない足 は null)
+  if(scr === 'replay') return pmPrepHlBucket5();
+  if(!pmHlOk(scr)) return null;
+  if(scr === 'quiz'){
+    const h = (typeof quizChartHover !== 'undefined') ? quizChartHover : null, L = (typeof quizChartLayout !== 'undefined') ? quizChartLayout : null; if(!h || !L) return null;
+    const i = h.idx, lim = quizDrillDisplayLimit(); if(i < L.left || i > L.right || (lim !== null && i > lim)) return null;
+    const cd = chartState.candles[i]; return cd ? cd.date + ' ' + cd.time : null;
+  }
+  const d = sldUi.drill, L = d && d._lay; if(!d || !L || !d.hover || sldDrag) return null;
+  const i = d.hover.idx; if(i < L.left || i > L.right) return null;
+  const cd = (d._shown || [])[i]; return cd ? cd.date + ' ' + cd.time : null;
+}
+function pmHlKey1(scr){ // いま、1分足ペインをhoverしている1分足の時刻(hoverしていない / ドラッグ中 / 5分足をhover中 は null)
+  if(scr === 'replay') return pmPrepHlKey1();
+  if(!pmHlOk(scr) || (m1Pane.drag && m1Pane.drag.screen === scr)) return null;
+  if(scr === 'quiz'){ if((typeof quizChartHover !== 'undefined') && quizChartHover) return null; }
+  else { const d = sldUi.drill; if(!d || d.hover || sldDrag) return null; }
+  const h = m1Pane.hover[scr], cs = m1Pane.cands && m1Pane.cands[scr]; if(!h || !cs) return null;
+  const c = cs[h.idx]; return c ? m1KeyMin(m1Key(c)) : null;
+}
+function pmHlDraw1m(scr, ctx, cs, L, lastReal, plotBottom){ // m1HlDraw の直後(1分足ペインの中)
+  if(scr === 'replay') return pmPrepHlDraw1m(ctx, cs, L, lastReal, plotBottom);
+  const rec = pmHlRec(scr); rec.drawn1 = null; const bk = pmHlBucket5(scr); if(!bk) return;
+  pmHlPaint1m(rec, ctx, cs, L, lastReal, plotBottom, bk);
+}
+function pmHlDraw5m(scr){ // 5分足を描いた後(1分足hover → 5分足の強調)
+  if(scr === 'replay') return pmPrepHlDraw5m();
+  const rec = pmHlRec(scr); rec.drawn5 = null; const key = pmHlKey1(scr); rec.k1 = key; if(!key) return;
+  if(scr === 'quiz'){
+    const cv = document.getElementById('quizCanvas'), D = (typeof quizChartLayout !== 'undefined') ? quizChartLayout : null; if(!cv || !D || !document.body.contains(cv)) return;
+    const xMax = D.padL + D.cw * (D.right - D.left + 1 + (D.off || 0)), lim = quizDrillDisplayLimit();
+    pmHlPaint5m(rec, cv, D, key, xMax, bk=> { const i = findCandleIndexByKey(bk), cd = chartState.candles[i]; return { i, exact: !!cd && (cd.date + ' ' + cd.time) === bk && (lim === null || i <= lim) }; });
+    return;
+  }
+  const d = sldUi.drill, cv = document.getElementById('sldCanvas'), D = d && d._lay, view = d && d._view, shown = d && d._shown; if(!cv || !D || !view || !shown) return;
+  const xMax = D.padL + D.cw * (D.right - D.left + 1 + (D.off || 0));
+  pmHlPaint5m(rec, cv, D, key, xMax, bk=> { const i = findCandleIndexByKey(bk, view), cd = view[i]; return { i, exact: !!cd && !cd._slot && i < shown.length && (cd.date + ' ' + cd.time) === bk }; });
+}
+function pmHlOn1m(scr){ // 1分足ペインのhover(mousemove / mouseleave)の後。hoverしている分が変わった時だけ、5分足を描き直す
+  if(scr === 'replay') return pmPrepHlOn1m();
+  if(!pmHlOk(scr)) return;
+  if(pmHlKey1(scr) === (pmHlRec(scr).k1 || null)) return;
+  if(scr === 'quiz'){ const cv = document.getElementById('quizCanvas'); if(cv) drawQuizChartNow(cv); } else sldDrillDraw();
+}
+// ---- Touch: タップでピン留め(replay の 5分足・1分足)----
+var pmHlPin = { scr:null, src:null, key:null, rs:null, date:null }; // src = '5'(5分足をタップ。key = その5分足の開始時刻)/ '1'(1分足をタップ。key = その1分の時刻)
+var pmHlSelBefore = null; // タップの指が触れた時に、お絵かきの図を選んでいたか(図の選択・選択解除のタップは、ピンにしない)
+function pmHlPinClear(){ const had = !!pmHlPin.key; pmHlPin.scr = pmHlPin.src = pmHlPin.key = pmHlPin.rs = pmHlPin.date = null; return had; }
+function pmHlPinValid(){ // ピンが、まだ有効か(別のセッション・別の日付・答え合わせ前・1分足ペインOFF なら捨てる)
+  const p = pmHlPin; if(!p.key) return false;
+  const rs = replayState; if(!rs || p.rs !== rs || p.date !== rs.sessionDate || !m1Pane.on.replay || !(pmPrepOnly(rs) || replayAnswerRevealed(rs))){ pmHlPinClear(); return false; }
+  return true;
+}
+function pmHlPinKey1(scr){ // Touch: ピン留めした1分(1分足をタップした時)。その1分足が、いま1分足ペインにある時だけ
+  const p = pmHlPin; if(scr !== 'replay' || !pmHlPinValid() || p.src !== '1') return null;
+  const cs = m1Pane.cands && m1Pane.cands.replay; return (cs && m1PaneExactIdx(cs, p.key) != null) ? p.key : null;
+}
+function pmHlPinBucket5(scr){ // Touch: ピン留めした5分足(5分足をタップした時)。その足が、いま画面に出ている実在の足の時だけ
+  const p = pmHlPin; if(scr !== 'replay' || !pmHlPinValid() || p.src !== '5') return null;
+  const rs = replayState, view = rs && rs._lastView; if(!view || !view.length) return null;
+  const i = findCandleIndexByKey(p.key, view), cd = view[i]; return (cd && (cd.date + ' ' + cd.time) === p.key && rs._lastDrawnCandles && rs._lastDrawnCandles[i]) ? p.key : null;
+}
+function pmHlPinOnDown(ev){ const t = ev && ev.target; if(t && (t.id === 'replayCanvas' || t.id === 'replayM1Canvas')) pmHlSelBefore = (typeof dl !== 'undefined' && dl) ? dl.sel : null; }
+function pmHlPinOnTap(ev){ // Touchの橋渡し(tkTouchEnd)が出した click だけ = 動かさずに離した1本指のタップ
+  const t = ev && ev.target; if(!t || (t.id !== 'replayCanvas' && t.id !== 'replayM1Canvas') || !pmHlTouch()) return;
+  const s = (typeof tkUi !== 'undefined' && tkUi) ? tkUi.touch : null; if(!s || s.cv !== t || s.mode !== 'drag' || s.moved) return;
+  const rs = replayState; if(!rs || !m1Pane.on.replay || !(pmPrepOnly(rs) || replayAnswerRevealed(rs))){ if(pmHlPinClear() && rs) drawReplayChart(); return; }
+  if(rs.redLineMode) return;
+  const mode = dlModeOf('replay'); if(dlActive('replay') && mode !== 'off' && mode !== 'select') return; // 描く道具がON = タップは作図に使う
+  if(pmHlSelBefore != null || dl.sel != null) return; // 図を選んだ / 選択を解いたタップ = お絵かきの操作が先
+  let key = null, src = null;
+  if(t.id === 'replayCanvas'){
+    src = '5'; const L = (typeof replayChartLayout !== 'undefined') ? replayChartLayout : null;
+    if(L){ const i = Math.round((ev.offsetX - L.padL)/L.cw + L.left - 0.5 - (L.off || 0)); if(i >= L.left && i <= L.right){ const cd = rs._lastDrawnCandles && rs._lastDrawnCandles[i]; if(cd) key = cd.date + ' ' + cd.time; } }
+  } else {
+    src = '1'; const L = m1Pane.layout.replay, d = m1Pane.drawn.replay, cs = m1Pane.cands.replay;
+    if(L && d && d.ok && cs){ const i = Math.round((ev.offsetX - L.padL)/L.cw + L.left - 0.5 - (L.off || 0)); if(i >= L.left && i <= Math.min(L.right, d.n - 1) && cs[i]) key = m1KeyMin(m1Key(cs[i])); }
+  }
+  const same = !!key && pmHlPin.key === key && pmHlPin.src === src && pmHlPin.rs === rs; // 同じ足をもう一度 = 解除 / 足の無い所(空白)= 解除
+  if(!key || same){ if(pmHlPinClear()) drawReplayChart(); return; }
+  pmHlPin = { scr:'replay', src, key, rs, date:rs.sessionDate }; drawReplayChart();
+}
+// ---- 設置(pmPrepHlInstall の後)----
+function pmHlInstallV064(){
+  if(window.__pmHlV064) return; window.__pmHlV064 = true;
+  const wrapAfter = (name, fn)=> { const o = window[name]; if(typeof o !== 'function' || o.__v064hl) return; const w = function(){ const r = o.apply(this, arguments); try{ fn.apply(this, arguments); }catch(e){ console.error('[hover ' + name + ']', e); } return r; }; w.__v064hl = true; w.__orig = o; window[name] = w; };
+  wrapAfter('drawQuizChartNow', ()=> pmHlDraw5m('quiz')); // チャート問題集: 5分足(+ 1分足ペイン)を描いた後に、1分足hover → 5分足の強調
+  wrapAfter('sldDrillDraw', ()=> pmHlDraw5m('sld')); // 損切り問題集: 同上
+  { const o = window.m1PaneToggle; if(typeof o === 'function' && !o.__v064hl){ const w = function(){ pmHlPinClear(); return o.apply(this, arguments); }; w.__v064hl = true; w.__orig = o; window.m1PaneToggle = w; } } // 1分足ペインの開閉 = ピンを消す
+  { const o = window.setView; if(typeof o === 'function' && !o.__v064hl){ const w = function(){ pmHlPinClear(); return o.apply(this, arguments); }; w.__v064hl = true; w.__orig = o; window.setView = w; } } // 画面の切替 = ピンを消す
+  document.addEventListener('mousedown', pmHlPinOnDown, true);
+  document.addEventListener('click', pmHlPinOnTap, true);
+}
+
 /* ---- [v0.6.3 r1.js] ---- */
 /* ============================================================
    [Web v0.6.3] ② 横方向の表示時間(チャートタブ / チャート練習 / 損切り問題の練習。1分足ペインの見出しの2行目)
@@ -32727,7 +33192,7 @@ function dlTriPx(g, it){ // 4つの端点の画面座標。どれか1つでも�
 }
 function dlTriDraw(ctx, scr, g, it, q, img2){ // 2本の線を、同じ色・同じ太さで描く(選んでいる時は、2本とも強調 + 端点4つ)。NYの画像の記録(g.rec)には、4つの端点を足す
   if(img2 && g.rec){ const r = g.rec[g.rec.length - 1]; if(r && r.id === it.id){ r.kind = 'tri'; r.tri = it.tri; r.x3 = q.x3; r.y3 = q.y3; r.x4 = q.x4; r.y4 = q.y4; r.t3 = it.t3; r.t4 = it.t4; r.p3 = it.p3; r.p4 = it.p4; } }
-  const sel = !img2 && dl.sel === it.id && dl.selScr === scr, col = it.c || '#FF9800';
+  const sel = dlSelDraw(img2, scr, it), col = it.c || '#FF9800';
   const path = ()=> { ctx.beginPath(); ctx.moveTo(q.x1, q.y1); ctx.lineTo(q.x2, q.y2); ctx.moveTo(q.x3, q.y3); ctx.lineTo(q.x4, q.y4); };
   if(sel){ ctx.setLineDash([]); ctx.strokeStyle = 'rgba(255,255,255,0.35)'; ctx.lineWidth = 6; path(); ctx.stroke(); }
   ctx.strokeStyle = col; ctx.lineWidth = sel ? 2.4 : 1.6; ctx.setLineDash(it.ph === 'ANSWER_REVIEW' ? [7, 4] : []); path(); ctx.stroke(); ctx.setLineDash([]);
@@ -32823,72 +33288,41 @@ function pmPrepStartBusyInstall(){ // 開始の処理中(と、完了後の短�
 
 var PM_PREP_HL_ROW = 19; // ラベルの縦位置だけ、チャートタブより1段下げる(予習画面の上端には、「練習開始 ▶」/「判断した時点 ▶ 答え合わせ」のラベルがあり、重なるため)
 var pmPrepHl = { k1:null, drawn1:null, drawn5:null }; // k1 = 5分足を最後に描いた時の、1分足側のhover(1分の時刻)/ drawn1 = 1分足ペインに描いた強調の記録 / drawn5 = 5分足に描いた強調の記録
-function pmPrepHlActive(){ return pmPrepOnly(replayState) && !!m1Pane.on.replay && !(typeof tkIsMobile === 'function' && tkIsMobile()); } // 予習画面 + 1分足ペインON + PC。それ以外は、何も描かない
+function pmPrepHlStateOk(){ return !!replayState && (pmPrepOnly(replayState) || replayAnswerRevealed(replayState)) && !!m1Pane.on.replay; } /* [v0.6.4 P1] 予習 + 答え合わせの後(練習中・回答前は、出さない) */
+function pmPrepHlActive(){ return pmPrepHlStateOk() && !(typeof tkIsMobile === 'function' && tkIsMobile()); } // 予習画面 + 1分足ペインON + PC。それ以外は、何も描かない
 function pmPrepHlKey1(){ // いま、1分足ペインをhoverしている1分足の時刻 'YYYY-MM-DD HH:MM'(hoverしていない / ドラッグ中 / 5分足をhover中 は null)
+  if(typeof pmHlTouch === 'function' && pmHlTouch()) return pmHlPinKey1('replay'); /* [v0.6.4 P1] Touch = タップでピン留めした1分だけ(hoverの残りは使わない) */
   if(!pmPrepHlActive() || replayChartHover || (m1Pane.drag && m1Pane.drag.screen === 'replay')) return null;
   const h = m1Pane.hover.replay, cs = m1Pane.cands && m1Pane.cands.replay; if(!h || !cs) return null;
   const c = cs[h.idx]; return c ? m1KeyMin(m1Key(c)) : null;
 }
 function pmPrepHlBucket5(){ // いま、5分足をhoverしている足の開始時刻 'YYYY-MM-DD HH:MM'(hoverしていない / パン中 / 画面の外 / 価格の無い未来側のスロット は null)
+  if(typeof pmHlTouch === 'function' && pmHlTouch()) return pmHlPinBucket5('replay'); /* [v0.6.4 P1] Touch = タップでピン留めした5分足だけ */
   const rs = replayState, lay = replayChartLayout; if(!pmPrepHlActive() || !replayChartHover || replayDragState || !lay) return null;
   const i = replayChartHover.idx; if(i < lay.left || i > lay.right) return null;
   const cd = rs && rs._lastDrawnCandles && rs._lastDrawnCandles[i]; return cd ? cd.date + ' ' + cd.time : null;
 }
-function pmPrepHlDraw1m(ctx, cs, L, lastReal, plotBottom){ // 5分足hover → 1分足ペイン(チャートタブの m1HlDraw と同じ作り・同じ見た目。チャートタブ用の状態 m1Hl は使わない)
+function pmPrepHlDraw1m(ctx, cs, L, lastReal, plotBottom){ // 5分足hover → 1分足ペイン(チャートタブの m1HlDraw と同じ作り・同じ見た目。[v0.6.4 P1] 描く部分は、問題集と共通の pmHlPaint1m)
   pmPrepHl.drawn1 = null;
   const bk = pmPrepHlBucket5(); if(!bk || !cs || !L) return;
-  const keys = [0, 1, 2, 3, 4].map(n=> replayAnalysisKeyMinusMin(bk, -n)), found = []; // その5分足の5分間(bk〜bk+4分)。1分足が無い分は、found に入らない = 強調しない(補間しない)
-  keys.forEach(k=> { const i = m1PaneExactIdx(cs, k); if(i != null) found.push(i); });
-  const hhmm = k=> k.slice(11, 16), col = '#FFB347', xMax = L.axisX, range = hhmm(keys[0]) + '〜' + hhmm(keys[4]);
-  const label = '5分 ' + hhmm(bk) + ' → 1分足 ' + range + (found.length < 5 ? '(' + found.length + '/5本)' : '');
-  const vis = found.filter(i=> i >= L.left && i <= lastReal);
-  ctx.save(); ctx.beginPath(); ctx.rect(L.padL, L.padT, Math.max(0, xMax - L.padL), L.plotH); ctx.clip(); ctx.font = 'bold 11px sans-serif'; ctx.textBaseline = 'middle';
-  const putLabel = (txt, lx)=> { const tw = ctx.measureText(txt).width; ctx.fillStyle = 'rgba(0,0,0,0.55)'; ctx.fillRect(lx - 3, L.padT + 3 + PM_PREP_HL_ROW, tw + 6, 16); ctx.fillStyle = col; ctx.fillText(txt, lx, L.padT + 11 + PM_PREP_HL_ROW); return tw; };
-  if(vis.length){
-    const runs = []; let a = vis[0], prev = vis[0]; // 連続した足ごとに1つの帯(足の無い分の隙間には、帯を伸ばさない)
-    vis.slice(1).forEach(i=> { if(i === prev + 1) prev = i; else { runs.push([a, prev]); a = prev = i; } }); runs.push([a, prev]);
-    runs.forEach(([i0, i1])=> { const x0 = L.idxToX(i0) - L.cw/2, x1 = L.idxToX(i1) + L.cw/2; ctx.fillStyle = 'rgba(255,179,71,0.16)'; ctx.fillRect(x0, L.padT, x1 - x0, L.plotH); ctx.strokeStyle = 'rgba(255,179,71,0.95)'; ctx.lineWidth = 1; ctx.setLineDash([]); ctx.beginPath(); ctx.moveTo(x0, L.padT); ctx.lineTo(x0, plotBottom); ctx.moveTo(x1, L.padT); ctx.lineTo(x1, plotBottom); ctx.stroke(); });
-    const xa = L.idxToX(vis[0]) - L.cw/2, xb = L.idxToX(vis[vis.length - 1]) + L.cw/2, tw = ctx.measureText(label).width;
-    putLabel(label, (xb + 6 + tw <= xMax) ? xb + 6 : Math.max(L.padL + 2, xa - 6 - tw));
-    pmPrepHl.drawn1 = { bk, keys, idx:found, visible:true, runs, x0:xa, x1:xb, label };
-  } else {
-    const side = !found.length ? 'none' : (found[0] < L.left ? 'left' : 'right'), txt = side === 'left' ? '◀ ' + label : side === 'right' ? label + ' ▶' : label + '(1分足なし)', tw = ctx.measureText(txt).width;
-    putLabel(txt, side === 'right' ? xMax - tw - 6 : L.padL + 6);
-    pmPrepHl.drawn1 = { bk, keys, idx:found, visible:false, side, label:txt };
-  }
-  ctx.restore();
+  pmHlPaint1m(pmPrepHl, ctx, cs, L, lastReal, plotBottom, bk);
 }
-function pmPrepHlDraw5m(){ // 1分足hover → 5分足(チャートタブの chartSyncDrawBody と同じ作り・同じ見た目。経済指標のポップアップは、既存の replayM1EconLink が担当 = ここでは出さない)
+function pmPrepHlDraw5m(){ // 1分足hover → 5分足(チャートタブの chartSyncDrawBody と同じ作り・同じ見た目。経済指標のポップアップは、既存の replayM1EconLink が担当 = ここでは出さない。[v0.6.4 P1] 描く部分は、問題集と共通の pmHlPaint5m)
   pmPrepHl.drawn5 = null; const key = pmPrepHlKey1(); pmPrepHl.k1 = key; // k1 = この描画で伝えた、1分足側のhover(hoverが変わった時だけ描き直すための目印)
   if(!key) return;
   const rs = replayState, canvas = document.getElementById('replayCanvas'), D = (typeof replayChartLayout !== 'undefined') ? replayChartLayout : null, view = rs && rs._lastView;
   if(!rs || !canvas || !D || !view || !view.length) return;
-  const bk = m1ToM5Bucket(key), i = findCandleIndexByKey(bk, view), cd = view[i], exact = !!cd && cd.date + ' ' + cd.time === bk && !!(rs._lastDrawnCandles && rs._lastDrawnCandles[i]); // 価格の無い未来側のスロットは「5分足なし」
-  const ctx = canvas.getContext('2d'), top = D.padT, h = D.plotH, xMax = canvas.clientWidth - REPLAY_PRICE_AXIS_W, hhmm = k=> k.slice(11, 16), col = '#FFB347', label = '1分 ' + hhmm(key) + ' → 5分足 ' + hhmm(bk);
-  ctx.save(); ctx.beginPath(); ctx.rect(D.padL, top, Math.max(0, xMax - D.padL), h); ctx.clip(); ctx.font = 'bold 11px sans-serif'; ctx.textBaseline = 'middle';
-  if(exact && i >= D.left && i <= D.right){
-    const x0 = D.idxToX(i) - D.cw / 2, off = m1MinutesBetween(bk, key), x = x0 + D.cw * (off + 0.5) / 5;
-    ctx.fillStyle = 'rgba(255,179,71,0.16)'; ctx.fillRect(x0, top, D.cw, h);
-    ctx.strokeStyle = 'rgba(255,179,71,0.95)'; ctx.lineWidth = 1; ctx.setLineDash([]); ctx.beginPath(); ctx.moveTo(x, top); ctx.lineTo(x, top + h); ctx.stroke();
-    const tw = ctx.measureText(label).width, lx = (x0 + D.cw + 6 + tw <= xMax) ? x0 + D.cw + 6 : Math.max(D.padL + 2, x0 - 6 - tw);
-    ctx.fillStyle = 'rgba(0,0,0,0.55)'; ctx.fillRect(lx - 3, top + 3 + PM_PREP_HL_ROW, tw + 6, 16); ctx.fillStyle = col; ctx.fillText(label, lx, top + 11 + PM_PREP_HL_ROW);
-    pmPrepHl.drawn5 = { key, bk, idx:i, visible:true, x0, w:D.cw, x, label };
-  } else {
-    const side = (!exact) ? 'none' : (i < D.left ? 'left' : 'right'), txt = side === 'left' ? '◀ ' + label : side === 'right' ? label + ' ▶' : label + '(5分足なし)', tw = ctx.measureText(txt).width;
-    const lx = side === 'right' ? xMax - tw - 6 : D.padL + 6; ctx.fillStyle = 'rgba(0,0,0,0.55)'; ctx.fillRect(lx - 3, top + 3 + PM_PREP_HL_ROW, tw + 6, 16); ctx.fillStyle = col; ctx.fillText(txt, lx, top + 11 + PM_PREP_HL_ROW);
-    pmPrepHl.drawn5 = { key, bk, idx:exact ? i : -1, visible:false, side, label:txt };
-  }
-  ctx.restore();
+  pmHlPaint5m(pmPrepHl, canvas, D, key, canvas.clientWidth - REPLAY_PRICE_AXIS_W, bk=> { const i = findCandleIndexByKey(bk, view), cd = view[i]; return { i, exact: !!cd && cd.date + ' ' + cd.time === bk && !!(rs._lastDrawnCandles && rs._lastDrawnCandles[i]) }; }); // 価格の無い未来側のスロットは「5分足なし」
 }
 function pmPrepHlOn1m(){ // 1分足ペインのhover(mousemove / mouseleave)の後。hoverしている分が変わった時だけ、5分足を描き直す(帯の位置を合わせる。1分足ペインは、その中で描き直される)
-  if(!pmPrepOnly(replayState) || !document.getElementById('replayCanvas')) return;
+  if(!pmPrepHlStateOk() || !document.getElementById('replayCanvas')) return;
   if(pmPrepHlKey1() !== (pmPrepHl.k1 || null)) drawReplayChart();
 }
 function pmPrepHlInstall(){
   const wrap = (name, make)=> { const o = window[name]; if(typeof o !== 'function' || o.__v062hl) return false; const w = make(o); if(typeof w !== 'function') return false; w.__v062hl = true; w.__orig = o; window[name] = w; return true; };
   wrap('m1HlDraw', o=> function(ctx, screen, cs, L, lastReal, plotBottom){ // m1PaneRender の中(十字カーソルの後)。チャートタブ用の処理は、そのまま先に呼ぶ
     const r = o.apply(this, arguments);
-    if(screen === 'replay'){ pmPrepHl.drawn1 = null; try{ pmPrepHlDraw1m(ctx, cs, L, lastReal, plotBottom); }catch(e){ console.error('[予習 hover 5分→1分]', e); } }
+    if(screen === 'replay' || screen === 'quiz' || screen === 'sld'){ pmHlRec(screen).drawn1 = null; try{ pmHlDraw1m(screen, ctx, cs, L, lastReal, plotBottom); }catch(e){ console.error('[hover 5分→1分]', screen, e); } } /* [v0.6.4 P1] 予習 + 答え合わせ後の replay / チャート問題集 / 損切り問題集 */
     return r;
   });
   wrap('replayM1EconLink', o=> function(){ // drawReplayChart の最後(5分足 + 1分足ペインの描画の後)。経済指標アイコンの強調より先に、帯を描く
@@ -32897,15 +33331,16 @@ function pmPrepHlInstall(){
   });
   wrap('m1PaneBind', o=> function(screen, canvas){
     const r = o.apply(this, arguments);
-    if(screen === 'replay' && canvas){
+    if((screen === 'replay' || screen === 'quiz' || screen === 'sld') && canvas){ /* [v0.6.4 P1] */
       const mv = canvas.onmousemove, lv = canvas.onmouseleave;
-      canvas.onmousemove = function(){ const rr = typeof mv === 'function' ? mv.apply(this, arguments) : undefined; try{ pmPrepHlOn1m(); }catch(e){ console.error('[予習 hover 1分→5分]', e); } return rr; };
-      canvas.onmouseleave = function(){ const rr = typeof lv === 'function' ? lv.apply(this, arguments) : undefined; try{ pmPrepHlOn1m(); }catch(e){ console.error('[予習 hover 1分→5分]', e); } return rr; };
+      canvas.onmousemove = function(){ const rr = typeof mv === 'function' ? mv.apply(this, arguments) : undefined; try{ pmHlOn1m(screen); }catch(e){ console.error('[hover 1分→5分]', screen, e); } return rr; };
+      canvas.onmouseleave = function(){ const rr = typeof lv === 'function' ? lv.apply(this, arguments) : undefined; try{ pmHlOn1m(screen); }catch(e){ console.error('[hover 1分→5分]', screen, e); } return rr; };
     }
     return r;
   });
 }
 pmPrepHlInstall();
+pmHlInstallV064(); /* [v0.6.4 P1] 問題集の5分足への描画 / ピンの掃除 / タップ */
 pmPrepStartBusyInstall();
 
 
@@ -33452,7 +33887,7 @@ async function researchReferences(ref, win, runs){
   const arrow = kind=> a=> { const k1 = a.date1 + ' ' + a.time1, k2 = a.date2 + ' ' + a.time2, p = (PATTERNS.find(x=> x[0] === a.pattern) || [])[1] || null, rec = (state.records || []).find(r=> r.linkedArrowId === a.id);
     return inWin(k1 < k2 ? k1 : k2, k1 < k2 ? k2 : k1) ? { id: a.id, kind, t1: k1, p1: a.price1, t2: k2, p2: a.price2, color: a.color || null, color_label: researchColorLabel(a.color), pattern: a.pattern || null, pattern_label: p, linked_record_id: rec ? rec.id : null, recorded_at: null } : null; };
   const arrows = (state.chartArrows || []).map(arrow('M5_ARROW')).concat((state.chartArrowsHTF || []).map(arrow('HTF_ARROW'))).filter(Boolean);
-  const drawings = (await researchDrawingItems()).filter(it=> it && it.k !== 'bdot' && inWin(...researchDrawSpan(it))).map(it=> ({ id: it.id, kind: dlIsHLine(it) ? 'hline' : (it.k === 'tri' ? 'triangle' : dlKindOf(it)), t1: it.t1, p1: it.p1, t2: it.t2, p2: it.p2, color: it.c || null, color_label: researchColorLabel(it.c), ...(it.k === 'age' ? { radius_px: it.r } : {}), ...(it.k === 'tri' ? dlTriResearch(it) : {}), phase_when_drawn: it.ph || null, replay_cursor_when_drawn: it.cur || null, recorded_at: researchIso(it.ts) }));
+  const drawings = (await researchDrawingItems()).filter(it=> it && it.k !== 'bdot' && inWin(...researchDrawSpan(it))).map(it=> ({ id: it.id, kind: dlIsHLine(it) ? 'hline' : (it.k === 'tri' ? 'triangle' : (it.k === 'age1' ? 'age_1m' : dlKindOf(it))), t1: it.t1, p1: it.p1, t2: it.t2, p2: it.p2, color: it.c || null, color_label: researchColorLabel(it.c), ...(it.k === 'age' ? { radius_px: it.r } : {}), ...(it.k === 'age1' ? { timeframe: 'M1' } : {}), ...(it.k === 'tri' ? dlTriResearch(it) : {}), phase_when_drawn: it.ph || null, replay_cursor_when_drawn: it.cur || null, recorded_at: researchIso(it.ts) }));
   const records = (state.records || []).filter(r=> pastRecordMarketOf(r) === market && pastRecordMarketDate(r) === date).map(r=> ({ id: r.id, date: r.date, time: r.time, market_session: pastRecordMarketOf(r), linked_arrow_id: r.linkedArrowId || null, confidence: r.conf || null, is_draft: !!r.draft, comment: r.comment || '', patterns: (r.patterns || []).map(code=> ({ code, label: (PATTERNS.find(x=> x[0] === code) || [])[1] || null })), ma: r.ma || [], line_relations: r.lineRel || [], bb: r.bb || [], ma_po: r.maPo || [], dow: r.dow || [], econ: r.econ || [], other: r.other || [], recorded_at: null }));
   const sl = (state.sldProblems || []).filter(p=> p.market_date === date && replayMarketNormalize(p.market_session) === market && !p.deleted_at).map(p=> ({ problem_id: p.problem_id, problem_version: p.problem_version, direction: p.direction, time_resolution: p.time_resolution, entry_time: p.entry_time, entry_price: p.entry_price, reference_exit_time: p.reference_exit_time, reference_exit_price: p.reference_exit_price, tolerance_before_bars: p.tolerance_before_bars, tolerance_after_bars: p.tolerance_after_bars, memo: p.memo, created_at: p.created_at, updated_at: p.updated_at, attempt_count: (state.sldAttempts || []).filter(a=> a.problem_id === p.problem_id).length }));
   return { price_ref: ref, observations: obs, manual_arrows: arrows, drawings, pattern_records: records, stop_loss_references: sl,
