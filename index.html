@@ -37905,5 +37905,434 @@ load().then(()=>{
   }, 30*60*1000);
 });
 </script>
+<script id="aiPracticeP0">
+/* ============================================================
+   [v0.6.5 P0] AI練習インターフェース(ai_practice_v1) — コマンド入出力 + 安全な observe
+   ------------------------------------------------------------
+   このブロックは、v0.6.4 の末尾に「足しただけ」のコードです。既存の関数の本文は、1文字も変えていません(保護85関数を含む)。
+   既存の関数は、最終的な window.* を呼ぶだけ(基底関数・replayState の直接の書き換えは、しません)。
+   P0 の範囲: status / start(進行なし)/ observe。時間進行・売買・保存・AIログは P1 以降。
+   未来情報: 応答は許可リストから新しいオブジェクトを組みます。replayState / oneMin / chartState / キャッシュ / Run / 所感の履歴 / Research Pack / Backup は返しません。
+   限界: 静的アプリなので、将来価格はページのメモリ上にあります。ページ内の JavaScript を実行できる主体には隠せません(AIには JS 実行手段を与えない前提)。
+   ============================================================ */
+(function(){
+'use strict';
+const SCHEMA = 'ai_practice_v1', BUILD = 'v0.6.5-P0 (2026-12-31-01)', LOCK_KEY = 'ai_mode_lock_v1', SETUP_PHRASE = 'AI専用にする';
+const LIM = { REQ_BYTES:16384, DEPTH:8, RESP_BYTES:65536, M1_DEF:60, M1_MAX:300, M5_DEF:120, M5_MAX:576, JOURNAL_MAX:100, HISTORY_MAX:30, REF_MAX_BARS:96, ECON_MAX:100, ECON_BEFORE_DEF:360, ECON_AFTER_DEF:720, ECON_MIN_MAX:1440 };
+const OPS = ['status','start','observe'];
+const SECTIONS = ['account','m1','m5','indicators','ref_window','econ','holiday'];
+const IND_NAMES = ['ma5','ma12','ma20','m5_75','mt15','mt1h','mt4h','mt15_75','bbMid','bbStd'];
+const FORBIDDEN = new Set(['__proto__','constructor','prototype']);
+const KEY_RE = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$/, DATE_RE = /^\d{4}-\d{2}-\d{2}$/, HM_RE = /^([01]\d|2[0-3]):[0-5]\d$/, ID_RE = /^[A-Za-z0-9._:-]{1,64}$/;
+
+function lockRead(){ try{ return window.localStorage.getItem(LOCK_KEY) === '1'; }catch(e){ return false; } }
+const LOCKED = lockRead();
+let SETUP = false; try{ SETUP = !LOCKED && new URLSearchParams(window.location.search).get('ai_mode') === 'setup'; }catch(e){ SETUP = false; }
+
+const aip = { locked:LOCKED, session:null, journal:new Map(), seq:0, busy:false, history:[], lastText:'', lastMeta:'', setup:{ checked:null, msg:'' } };
+
+/* ---------- 小さな道具 ---------- */
+const pad2 = n=> String(n).padStart(2,'0');
+const esc = s=> String(s).replace(/[&<>"']/g, c=> ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+function validDate(s){ if(typeof s!=='string' || !DATE_RE.test(s)) return false; const y = +s.slice(0,4), m = +s.slice(5,7), d = +s.slice(8,10), t = new Date(Date.UTC(y, m-1, d)); return y>=2000 && y<=2100 && t.getUTCFullYear()===y && t.getUTCMonth()===m-1 && t.getUTCDate()===d; }
+function validKey(s){ return typeof s==='string' && KEY_RE.test(s) && validDate(s.slice(0,10)) && HM_RE.test(s.slice(11,16)); }
+function keyMs(k){ return Date.UTC(+k.slice(0,4), +k.slice(5,7)-1, +k.slice(8,10), +k.slice(11,13), +k.slice(14,16)); }
+function msKey(ms){ const iso = new Date(ms).toISOString(); return iso.slice(0,10)+' '+iso.slice(11,16); }
+function utf8Len(s){ return new TextEncoder().encode(s).length; }
+function canon(v){ if(v===null || typeof v!=='object') return JSON.stringify(v); if(Array.isArray(v)) return '['+v.map(canon).join(',')+']'; return '{'+Object.keys(v).sort().map(k=> JSON.stringify(k)+':'+canon(v[k])).join(',')+'}'; }
+const fin = x=> (typeof x==='number' && isFinite(x)) ? x : null;
+const r7 = x=> (typeof x==='number' && isFinite(x)) ? Math.round(x*1e7)/1e7 : null;
+const prim = v=> (typeof v==='string' || (typeof v==='number' && isFinite(v)) || typeof v==='boolean') ? v : null;
+function bar(c){ return [c.date+' '+c.time, c.o, c.h, c.l, c.c]; }
+function ckey(c){ return c.date+' '+c.time; }
+
+class AipError extends Error { constructor(code, message, detail, stateChanged){ super(message); this.code = code; this.detail = detail || null; this.stateChanged = !!stateChanged; } }
+const bad = (code, message, detail)=> new AipError(code, message, detail, false);
+
+/* ---------- セッションの見え方(読み取りだけ) ---------- */
+function sessionAlive(){ return !!(aip.session && typeof replayState!=='undefined' && replayState && replayState === aip.session.rs); }
+function cursorOf(rs){ const c = rs.use1m ? rs.oneMin[rs.cursor1mIdx] : null; return c ? ckey(c) : null; }
+function frontierOf(rs){ const cur = cursorOf(rs), f = rs.frontierTime; return (typeof f==='string' && cur && f > cur) ? f : cur; } // replayRevealedFrontier は呼ばない(あれは、読むだけで rs.frontierTime を書き換えるため)
+function phaseOf(rs){
+  if(replayReviewLocked(rs)) return 'REVIEW';
+  if(replayAtEnd()) return 'ENDED';
+  if(replayAtStartState()) return 'START_STATE';
+  return 'IN_PROGRESS';
+}
+function sessionView(){
+  if(!aip.session) return { session_id:null, phase:'NO_SESSION', cursor:null, frontier:null };
+  if(!sessionAlive()) return { session_id:aip.session.id, phase:'SESSION_LOST', cursor:null, frontier:null };
+  const rs = aip.session.rs; return { session_id:aip.session.id, phase:phaseOf(rs), cursor:cursorOf(rs), frontier:frontierOf(rs) };
+}
+function appReady(){ try{ return !state.loading && webPref.loaded === true && replayMarket.loaded === true; }catch(e){ return false; } }
+
+/* ---------- 入力の検査(状態を一切変えない) ---------- */
+function scanJson(v, depth){ // 深さ・禁止キー・非有限数を、明示的なスタックで調べる
+  const st = [[v, 1]];
+  while(st.length){
+    const [x, d] = st.pop();
+    if(d > depth) throw bad('TOO_DEEP', 'JSONの入れ子が深すぎます(上限 '+depth+')');
+    if(typeof x==='number' && !isFinite(x)) throw bad('NON_FINITE_NUMBER', '有限でない数値は受け付けません');
+    if(x && typeof x==='object'){
+      if(Array.isArray(x)){ for(const y of x) st.push([y, d+1]); }
+      else for(const k of Object.keys(x)){ if(FORBIDDEN.has(k)) throw bad('FORBIDDEN_KEY', '使えないキーです: '+k); st.push([x[k], d+1]); }
+    }
+  }
+}
+const isObj = v=> v!==null && typeof v==='object' && !Array.isArray(v);
+function onlyKeys(o, allowed, where){ for(const k of Object.keys(o)) if(!allowed.includes(k)) throw bad('UNKNOWN_FIELD', where+' に、知らない項目があります: '+k, { field:k, allowed }); }
+function intArg(v, name, lo, hi, dflt){ if(v===undefined) return dflt; if(typeof v!=='number' || !Number.isInteger(v)) throw bad('INVALID_ARGUMENT', name+' は整数で指定してください'); if(v<lo || v>hi) throw bad('OUT_OF_RANGE', name+' は '+lo+'〜'+hi+' の範囲です', { value:v }); return v; }
+function hmArg(v, name){ if(typeof v!=='string' || !HM_RE.test(v)) throw bad('INVALID_TIME', name+' は HH:MM(00:00〜23:59)で指定してください', { value:v }); return v; }
+
+function parseRequest(text){
+  if(typeof text!=='string') throw bad('INVALID_JSON', '要求は文字列(JSON)で渡してください');
+  if(utf8Len(text) > LIM.REQ_BYTES) throw bad('REQUEST_TOO_LARGE', '要求が大きすぎます(上限 '+LIM.REQ_BYTES+' バイト)');
+  let o; try{ o = JSON.parse(text); }catch(e){ throw bad('INVALID_JSON', 'JSONとして読めません'); }
+  if(!isObj(o)) throw bad('INVALID_JSON', '要求はJSONのオブジェクト({…})で渡してください');
+  scanJson(o, LIM.DEPTH);
+  const rid = (typeof o.request_id==='string' && ID_RE.test(o.request_id)) ? o.request_id : null;
+  const wrap = e=>{ if(e instanceof AipError) e.requestId = rid, e.opName = (typeof o.op==='string' ? o.op : null); throw e; };
+  try{
+    onlyKeys(o, ['schema','request_id','session_id','expected_cursor','op','args'], '要求');
+    if(o.schema !== SCHEMA) throw bad('SCHEMA_MISMATCH', 'schema は "'+SCHEMA+'" にしてください', { got:prim(o.schema) });
+    if(!rid) throw bad('INVALID_REQUEST_ID', 'request_id は英数字・._:- の1〜64文字です');
+    if(typeof o.op!=='string' || !OPS.includes(o.op)) throw bad('UNKNOWN_OP', '知らない op です', { allowed:OPS, got:prim(o.op) });
+    if(o.session_id!==undefined && (typeof o.session_id!=='string' || !ID_RE.test(o.session_id))) throw bad('INVALID_ARGUMENT', 'session_id の形が正しくありません');
+    if(o.expected_cursor!==undefined && !validKey(o.expected_cursor)) throw bad('INVALID_TIME', 'expected_cursor は "YYYY-MM-DD HH:MM" の実在する日時です', { value:prim(o.expected_cursor) });
+    const args = o.args===undefined ? {} : o.args; if(!isObj(args)) throw bad('INVALID_ARGUMENT', 'args はオブジェクトで渡してください');
+    return { request_id:rid, session_id:o.session_id, expected_cursor:o.expected_cursor, op:o.op, args:validateArgs(o.op, args), canon:canon({ schema:o.schema, request_id:rid, session_id:o.session_id, expected_cursor:o.expected_cursor, op:o.op, args }) };
+  }catch(e){ wrap(e); }
+}
+function validateArgs(op, a){
+  if(op==='status'){ onlyKeys(a, [], 'args'); return {}; }
+  if(op==='start'){
+    onlyKeys(a, ['market','date','abandon_previous'], 'args');
+    if(a.market!=='NY' && a.market!=='EUROPE') throw bad('INVALID_ARGUMENT', 'market は "NY" か "EUROPE" です', { got:prim(a.market) });
+    if(!validDate(a.date)) throw bad('INVALID_TIME', 'date は実在する日付 "YYYY-MM-DD" です', { got:prim(a.date) });
+    if(a.abandon_previous!==undefined && typeof a.abandon_previous!=='boolean') throw bad('INVALID_ARGUMENT', 'abandon_previous は true / false です');
+    return { market:a.market, date:a.date, abandon_previous:a.abandon_previous===true };
+  }
+  onlyKeys(a, ['m1_bars','m5_bars','indicators','sections','ref_window','econ_window'], 'args'); // observe
+  const out = { m1_bars:intArg(a.m1_bars, 'm1_bars', 0, LIM.M1_MAX, LIM.M1_DEF), m5_bars:intArg(a.m5_bars, 'm5_bars', 0, LIM.M5_MAX, LIM.M5_DEF) };
+  const listArg = (v, name, allowed, dflt)=>{ if(v===undefined) return dflt.slice(); if(!Array.isArray(v) || v.length>allowed.length) throw bad('INVALID_ARGUMENT', name+' は配列です'); const s = new Set(); for(const x of v){ if(typeof x!=='string' || !allowed.includes(x)) throw bad('INVALID_ARGUMENT', name+' に、使えない値があります', { allowed, got:prim(x) }); s.add(x); } return [...s]; };
+  out.indicators = listArg(a.indicators, 'indicators', IND_NAMES, IND_NAMES);
+  out.sections = listArg(a.sections, 'sections', SECTIONS, SECTIONS);
+  if(a.ref_window!==undefined){ if(!isObj(a.ref_window)) throw bad('INVALID_ARGUMENT', 'ref_window はオブジェクトです'); onlyKeys(a.ref_window, ['from','to'], 'ref_window'); out.ref_window = { from:hmArg(a.ref_window.from===undefined ? '14:30' : a.ref_window.from, 'ref_window.from'), to:hmArg(a.ref_window.to===undefined ? '15:15' : a.ref_window.to, 'ref_window.to') }; if(out.ref_window.from > out.ref_window.to) throw bad('INVALID_TIME', 'ref_window は from ≦ to にしてください'); if((+out.ref_window.to.slice(0,2)*60 + +out.ref_window.to.slice(3)) - (+out.ref_window.from.slice(0,2)*60 + +out.ref_window.from.slice(3)) > (LIM.REF_MAX_BARS-1)*5) throw bad('OUT_OF_RANGE', 'ref_window が長すぎます(最大 '+LIM.REF_MAX_BARS+' 本分)'); }
+  else out.ref_window = { from:'14:30', to:'15:15' };
+  if(a.econ_window!==undefined){ if(!isObj(a.econ_window)) throw bad('INVALID_ARGUMENT', 'econ_window はオブジェクトです'); onlyKeys(a.econ_window, ['before_minutes','after_minutes'], 'econ_window'); out.econ_window = { before_minutes:intArg(a.econ_window.before_minutes, 'econ_window.before_minutes', 0, LIM.ECON_MIN_MAX, LIM.ECON_BEFORE_DEF), after_minutes:intArg(a.econ_window.after_minutes, 'econ_window.after_minutes', 0, LIM.ECON_MIN_MAX, LIM.ECON_AFTER_DEF) }; }
+  else out.econ_window = { before_minutes:LIM.ECON_BEFORE_DEF, after_minutes:LIM.ECON_AFTER_DEF };
+  return out;
+}
+
+/* ---------- 応答の組み立て ---------- */
+function respond(req, ok, fields, stateChanged){
+  const sv = sessionView(), o = Object.assign({ schema:SCHEMA, request_id:req && req.request_id || null, ok, op:req && req.op || null, seq:++aip.seq, session_id:sv.session_id, phase:sv.phase, cursor:sv.cursor, frontier:sv.frontier, state_changed:stateChanged===undefined ? false : stateChanged }, fields || {});
+  return o;
+}
+function errorOf(e, req){
+  if(e instanceof AipError){ return respond(req || { request_id:e.requestId || null, op:e.opName || null }, false, { error:Object.assign({ code:e.code, message:e.message }, e.detail ? { detail:e.detail } : {}) }, e.stateChanged ? true : false); }
+  return respond(req || null, false, { error:{ code:'INTERNAL_ERROR', message:String(e && e.message || e).slice(0, 200) } }, 'UNKNOWN');
+}
+
+/* ---------- 経済指標(予定だけ。許可リストで新しいオブジェクトを組む) ---------- */
+function sameJson(a, b){ try{ return a===b || (Array.isArray(a) && Array.isArray(b) && a.length===b.length && JSON.stringify(a)===JSON.stringify(b)); }catch(e){ return false; } }
+function econBlock(rs, cursor, ew, marketDate){
+  const cm = keyMs(cursor), from = cm - ew.before_minutes*60000, to = cm + ew.after_minutes*60000, d0 = msKey(from).slice(0,10), d1 = msKey(to).slice(0,10);
+  const dates = new Set([cursor.slice(0,10), marketDate]);
+  const srcs = [['MINKABU', state.econEvents, (typeof DEFAULT_ECON_EVENTS_SAMPLE!=='undefined') ? DEFAULT_ECON_EVENTS_SAMPLE : null], ['MQL5', state.mql5Events, null]];
+  const out = []; const truncated = [];
+  for(const [name, arr, sample] of srcs){
+    if(!Array.isArray(arr) || arr.length===0){ out.push({ source:name, status:'NOT_LOADED', events:[], note:'取り込み済みのデータがありません(予定の有無は不明)' }); continue; }
+    if(sample && sameJson(arr, sample)){ out.push({ source:name, status:'SAMPLE_DATA_IGNORED', events:[], note:'既定のサンプルデータです。根拠には使いません(予定の有無は不明)' }); continue; }
+    let min = null, max = null; const evs = [];
+    for(const ev of arr){
+      if(!ev || typeof ev.date!=='string') continue;
+      if(min===null || ev.date<min) min = ev.date; if(max===null || ev.date>max) max = ev.date;
+      const timed = typeof ev.time==='string' && /^\d{1,2}:\d{2}$/.test(ev.time);
+      if(timed){
+        if(ev.date < d0 || ev.date > d1) continue;
+        const t = ev.time.length===4 ? '0'+ev.time : ev.time; if(!validKey(ev.date+' '+t)) continue;
+        const mins = Math.round((keyMs(ev.date+' '+t) - cm)/60000);
+        if(mins < -ew.before_minutes || mins > ew.after_minutes) continue;
+        evs.push({ _k:ev.date+' '+t, o:{ source:name, date:ev.date, time:t, country:prim(ev.country), importance:prim(ev.importance), event:prim(ev.event), previous:prim(ev.previous), forecast:prim(ev.forecast), relative_minutes:mins, scheduled_time_passed:mins<=0, release_status:'UNKNOWN', time_status:'UNKNOWN' } });
+      } else if(dates.has(ev.date)){
+        evs.push({ _k:ev.date+' ~', o:{ source:name, date:ev.date, time:null, country:prim(ev.country), importance:prim(ev.importance), event:prim(ev.event), previous:prim(ev.previous), forecast:prim(ev.forecast), relative_minutes:null, scheduled_time_passed:null, release_status:'UNKNOWN', time_status:'UNKNOWN' } });
+      }
+    }
+    evs.sort((a, b)=> a._k < b._k ? -1 : a._k > b._k ? 1 : 0);
+    let list = evs.map(x=> x.o); if(list.length > LIM.ECON_MAX){ truncated.push({ field:'econ.'+name, requested:list.length, returned:LIM.ECON_MAX, reason:'件数の上限' }); list = list.slice(0, LIM.ECON_MAX); }
+    const covers = (min!==null && max!==null) ? (min <= d0 && max >= d1) : false;
+    out.push({ source:name, status:list.length ? 'EVENTS' : 'UNKNOWN', events:list, loaded_range_covers_window:covers, note:list.length ? '予定時刻を過ぎたこと(scheduled_time_passed)は、実際に発表されたことを意味しません。actual・改定値・pipsChange・previous_display・time_mode は出しません' : '窓の中に予定がありません。取り込み範囲の完全性を示す情報が無いため、「予定なし」とは断定できません' });
+  }
+  return { block:{ window:{ before_minutes:ew.before_minutes, after_minutes:ew.after_minutes }, sources:out, time_unit:'JST相当(CSVの日時のまま)' }, truncated };
+}
+
+/* ---------- 祝日(HOLIDAY / NONE / UNKNOWN。P0 は範囲メタデータが無いので NONE にはならない) ---------- */
+function holidayBlock(rs, cursor, marketDate){
+  const market = rs.marketSession === 'NY' ? 'NY' : 'EUROPE', need = market==='NY' ? 'ny' : 'europe';
+  const arr = state.holidays, sample = (typeof DEFAULT_HOLIDAYS_SAMPLE!=='undefined') ? DEFAULT_HOLIDAYS_SAMPLE : null;
+  const base = { market, market_date:marketDate, market_closure:'UNKNOWN', shortened_trading:'UNKNOWN', note:'祝日は、市場の休場・短縮取引を示しません。休場・短縮取引の根拠データはありません' };
+  if(!Array.isArray(arr) || arr.length===0) return Object.assign(base, { status:'UNKNOWN', source_status:'NOT_LOADED', records:[], reason:'祝日データが取り込まれていません' });
+  if(sample && sameJson(arr, sample)) return Object.assign(base, { status:'UNKNOWN', source_status:'SAMPLE_DATA_IGNORED', records:[], reason:'既定のサンプルデータです。根拠には使いません' });
+  const dates = [...new Set([marketDate, cursor.slice(0,10)])], recs = [];
+  for(const h of arr){
+    if(!h || typeof h.date!=='string' || !dates.includes(h.date) || typeof h.country!=='string') continue;
+    let codes = []; try{ codes = holidayRegionCodes(h.country); }catch(e){}
+    if(!codes.includes(need)) continue;
+    let sess = null; try{ const r = holidaySessionRange(h.country, h.date); sess = { start_hour_jst:r.startHour, end_hour_jst:r.endHour, next_day:!!r.nextDay }; }catch(e){}
+    recs.push({ date:h.date, country:h.country, name:prim(h.name), role:h.date===marketDate ? 'market_date' : 'cursor_calendar_date', affected_session_jst:sess });
+  }
+  if(recs.length) return Object.assign(base, { status:'HOLIDAY', source_status:'IMPORTED(信頼性は未検証)', records:recs });
+  return Object.assign(base, { status:'UNKNOWN', source_status:'IMPORTED_NO_RANGE_METADATA', records:[], reason:'取り込み範囲を確認できる情報が無いため、「祝日なし(NONE)」とは断定できません' });
+}
+
+/* ---------- observe ---------- */
+function gapsOf(keys){ const g = []; for(let i=1;i<keys.length;i++){ const a = keyMs(keys[i-1]), b = keyMs(keys[i]); if(b - a !== 60000) g.push([keys[i-1], keys[i], Math.round((b-a)/60000)]); if(g.length>=20) break; } return g; }
+function gaps5Of(keys){ const g = []; for(let i=1;i<keys.length;i++){ const a = keyMs(keys[i-1]), b = keyMs(keys[i]); if(b - a !== 300000) g.push([keys[i-1], keys[i], Math.round((b-a)/60000)]); if(g.length>=20) break; } return g; }
+function buildObservation(rs, args, shrink){
+  const idx = rs.cursor1mIdx, cur = rs.oneMin[idx], cursor = ckey(cur), marketDate = rs.sessionDate, S = new Set(args.sections), truncated = [];
+  const m1n = Math.max(0, Math.min(args.m1_bars, shrink.m1)), m5n = Math.max(0, Math.min(args.m5_bars, shrink.m5));
+  if(m1n < args.m1_bars) truncated.push({ field:'m1.bars', requested:args.m1_bars, returned:m1n, reason:'応答サイズの上限(最も古い足から切り詰め)' });
+  if(m5n < args.m5_bars) truncated.push({ field:'m5.closed', requested:args.m5_bars, returned:m5n, reason:'応答サイズの上限(最も古い足から切り詰め)' });
+  const res = { conventions:{ times:'JST相当(CSVの日時のまま)', m5_closed_rule:'M5は、次のバケットの最初のM1が公開された時に確定する。cursorの足が属するM5は forming(形成中)', price_source:'M1(cursorの足の終値が現在値・Entry価格)', bars_format:'[ "YYYY-MM-DD HH:MM", o, h, l, c ]' },
+    session:{ market:rs.marketSession, market_date:marketDate, open_date:rs.openDate, open_time:rs.openTime, is_start_state:replayAtStartState(), note:replayAtStartState() ? '開始状態: 市場開始の足は未公開(最初の → で公開)' : null },
+    current_m1:bar(cur) };
+  const needB = S.has('m5') || S.has('indicators') || S.has('ref_window');
+  let b = null, real = null; if(needB){ b = build5mFrom1m(rs.oneMin, idx); real = b.forming ? b.closed.concat([b.forming]) : b.closed; }
+  if(S.has('m1')){
+    const from = Math.max(0, idx - m1n + 1), bars = m1n>0 ? rs.oneMin.slice(from, idx+1) : [];
+    res.m1 = { requested:args.m1_bars, returned:bars.length, available_before_cursor:idx+1, bars:bars.map(bar), gaps:gapsOf(bars.map(ckey)) };
+  }
+  if(S.has('m5')){
+    const closed = b.closed, from = Math.max(0, closed.length - m5n), cl = m5n>0 ? closed.slice(from) : [];
+    let formingM1 = 0; if(b.forming){ for(let i=idx; i>=0 && rs.oneMin[i].date===b.forming.date && b.forming.time===fiveMinBucketTime(rs.oneMin[i].time); i--) formingM1++; }
+    res.m5 = { requested:args.m5_bars, returned_closed:cl.length, closed_available:closed.length, closed:cl.map(bar), forming:b.forming ? { bar:bar(b.forming), m1_count:formingM1, status:'forming' } : null, gaps:gaps5Of(cl.map(ckey)) };
+  }
+  if(S.has('indicators')){
+    const ind = computeIndicatorsFor(real.map(c=> ({ date:c.date, time:c.time, o:c.o, h:c.h, l:c.l, c:c.c }))); // 値のコピーで計算する(computeIndicatorsFor は渡された足に内部キャッシュを書き込む)
+    const n = Math.min(real.length, (m5n>0 ? m5n : 0) + (b.forming ? 1 : 0)), start = real.length - n, vals = {};
+    for(const name of args.indicators){ const s = ind[name]; vals[name] = Array.isArray(s) ? s.slice(start).map(r7) : []; }
+    res.indicators = { timeframe:'M5', computed_from:'cursorまでの公開済みM1から作ったM5(確定+形成中)', aligned_to:'m5.closed の最後 '+Math.max(0, n - (b.forming ? 1 : 0))+' 本 + forming', n, precision:'小数7桁', values:vals };
+  }
+  if(S.has('ref_window')){
+    const rw = args.ref_window, d = rs.openDate, from = d+' '+rw.from, to = d+' '+rw.to, have = new Map(); let any = false;
+    for(const c of real){ const k = ckey(c); if(k >= from && k <= to){ have.set(k, c); any = true; } }
+    const bars = [], missing = []; let clipped = false;
+    for(let ms = keyMs(from); ms <= keyMs(to); ms += 300000){ const k = msKey(ms); if(k > cursor){ clipped = true; continue; } const c = have.get(k); if(c) bars.push(bar(c)); else missing.push(k); }
+    res.ref_window = { date:d, from:rw.from, to:rw.to, bars, missing, clipped_by_cursor:clipped, includes_forming:!!(b.forming && have.get(ckey(b.forming))), note:'日本時間14:55付近の観察の補助範囲(既定 14:30〜15:15)。固定ルールではありません。自動検出・自動線決定は行いません' };
+    if(!any && !missing.length && !clipped) res.ref_window.note += '(範囲に足がありません)';
+  }
+  let ec = null;
+  if(S.has('econ')){ ec = econBlock(rs, cursor, args.econ_window, marketDate); res.econ = ec.block; truncated.push(...ec.truncated); }
+  if(S.has('holiday')) res.holiday = holidayBlock(rs, cursor, marketDate);
+  if(S.has('account')) res.account = { positions:rs.positions.map(p=> ({ id:prim(p.id), direction:prim(p.direction), entry_time:prim(p.entryDate)+' '+prim(p.entryTime), entry_price:fin(p.entryPrice) })), closed_count:rs.closedTrades.length, red_lines:(rs.redLines||[]).map(fin), red_lines_frozen:replayRedLinesLocked(), observation_locked:!!rs.obsLock };
+  if(truncated.length) res.truncated = truncated;
+  return res;
+}
+
+/* ---------- ops ---------- */
+function bytesOf(s){ return utf8Len(s); }
+function opStatus(req){
+  return respond(req, true, { result:{ build:BUILD, ai_mode:true, app_ready:appReady(), ops:OPS, schema:SCHEMA, limits:{ request_bytes:LIM.REQ_BYTES, response_bytes:LIM.RESP_BYTES, json_depth:LIM.DEPTH, m1_bars_max:LIM.M1_MAX, m5_bars_max:LIM.M5_MAX }, obs_show:(typeof webPref!=='undefined' && webPref.obsShow===false) ? false : true,
+    session:aip.session ? { session_id:aip.session.id, alive:sessionAlive(), market:aip.session.market, market_date:aip.session.market_date } : null } });
+}
+async function dataReadiness(){
+  await ensureCandleIndexLoaded(); await ensureCandleIndex1mLoaded();
+  const i5 = chartState.index, i1 = state1m.index;
+  return { m5:i5 && i5.months && i5.months.length ? { min_date:i5.minDate || null, max_date:i5.maxDate || null } : null, m1:i1 && i1.minDate ? { min_date:i1.minDate, max_date:i1.maxDate || null } : null };
+}
+async function opStart(req){
+  const a = req.args;
+  if(!appReady()) throw bad('APP_LOADING', 'アプリの読み込み中です。少し待ってからやり直してください');
+  if(typeof webPref!=='undefined' && webPref.obsShow === false) throw bad('OBS_SHOW_OFF', '「所感表示」がOFFです。AI練習は、所感(事実・見立て・想定)の入力が必要なため、ONにしてから(AIモードに入る前に)やり直してください');
+  const cur = (typeof replayState!=='undefined') ? replayState : null;
+  if(cur){
+    if(!(aip.session && aip.session.rs === cur)) throw bad('FOREIGN_SESSION', 'AI練習以外のセッションが動いています');
+    if(!a.abandon_previous) throw bad('SESSION_ACTIVE', 'セッションが既にあります。やり直す時は abandon_previous:true を指定してください', { session_id:aip.session.id });
+    if(!replayAtStartState() || cur.positions.length || cur.closedTrades.length || cur.obsLock) throw bad('SESSION_IN_PROGRESS', '進行中のセッションは、P0 では破棄できません(finish は P1 以降)', { session_id:aip.session.id });
+  }
+  const dr = await dataReadiness();
+  if(!dr.m5) throw bad('M5_NOT_LOADED', '5分足データが読み込まれていません');
+  if(!dr.m1) throw bad('M1_NOT_LOADED', '1分足データが読み込まれていません(AI練習は1分足が必要です)');
+  const rd = await pmResolveTradingDate(a.date, a.market);
+  if(!rd) throw bad('DATE_NOT_AVAILABLE', '指定日以降に、練習できる日がありません(データ範囲外)', { requested:a.date, market:a.market });
+  if(rd !== a.date) throw bad('DATE_RESOLVED_DIFFERENT', '指定日は練習できる日ではありません。自動では別の日へ移りません', { requested:a.date, resolved:rd, market:a.market });
+  if(dr.m1.min_date > rd || (dr.m1.max_date && dr.m1.max_date < rd)) throw bad('M1_RANGE', '1分足データが、指定日をカバーしていません', { requested:rd, m1_min_date:dr.m1.min_date, m1_max_date:dr.m1.max_date });
+  // 既存エンジンと同じ判定(1分足が、表示の起点より前の分までカバーしているか)を、開始の前に確かめる
+  await activateChartMonths([shiftMonthKey(rd.slice(0,7), -1), rd.slice(0,7), addDaysStr(rd, 4).slice(0,7)]);
+  const openTime = replayMarketProfile(a.market).openTime(rd); let sIdx = findCandleIndexByKey(rd+' '+openTime);
+  if(sIdx==null || !chartState.candles[sIdx] || chartState.candles[sIdx].date!==rd || chartState.candles[sIdx].time!==openTime) throw bad('OPEN_BAR_MISSING', '市場開始時刻の5分足がありません', { market_date:rd, open_time:openTime });
+  const lookbackDate = chartState.candles[Math.max(0, sIdx-100)].date;
+  if(!(dr.m1.min_date <= lookbackDate)) throw bad('M1_INSUFFICIENT', '1分足データが、練習に必要な期間(開始の約8時間前から)をカバーしていません', { required_from:lookbackDate, m1_min_date:dr.m1.min_date });
+  const arr = await loadMonth1m(rd.slice(0,7)), openKey = rd+' '+openTime, preKey = msKey(keyMs(openKey) - 60000); let hasOpen = false, hasPre = false;
+  for(const c of arr){ const k = ckey(c); if(k===openKey) hasOpen = true; else if(k===preKey) hasPre = true; if(hasOpen && hasPre) break; }
+  if(!hasPre || !hasOpen) throw bad('M1_GAP_AT_OPEN', '開始時刻の前後の1分足が欠けています', { need:[preKey, openKey], has_pre:hasPre, has_open:hasOpen });
+  // ここまでが「拒否」の検査(保存・セッションの変更なし)。以降は、既存の経路で開始する
+  if(!setReplayMarket(a.market)) throw bad('MARKET_SWITCH_BLOCKED', '市場を切り替えられません', { reason:(typeof replayMarketSwitchBlocker==='function') ? prim(replayMarketSwitchBlocker()) : null });
+  let rs = null, vfail = null;
+  try{
+    await pmBeginPractice(rd, { scope:'DAY_FOCUS', prep:false }); rs = replayState;
+    if(!rs || rs === cur) vfail = '新しいセッションが作られませんでした';
+    else if(rs.sessionDate !== rd || rs.marketSession !== a.market) vfail = '市場日または市場が、要求と違います';
+    else if(!rs.use1m) vfail = '1分足モードで開始できませんでした';
+    else if(!replayAtStartState()) vfail = '開始状態ではありません';
+    else if(cursorOf(rs) !== preKey) vfail = 'cursor が、市場開始の1分前ではありません: '+cursorOf(rs);
+  }catch(e){ vfail = '開始中に例外: '+String(e && e.message || e).slice(0, 120); }
+  if(vfail){ try{ replayState = null; }catch(e){} aip.session = null; try{ render(); }catch(e){} throw new AipError('START_VERIFY_FAILED', '開始の検証に失敗しました(セッションは破棄しました): '+vfail, null, true); }
+  const id = 'ai-'+Date.now().toString(36)+Math.random().toString(36).slice(2, 7);
+  aip.session = { id, rs, market:a.market, market_date:rd, requested_date:a.date, observed:0, started_at:new Date().toISOString() };
+  return respond(req, true, { result:{ session_id:id, market:a.market, market_date:rd, requested_date:a.date, open_date:rs.openDate, open_time:rs.openTime, mode:'M1', start_cursor:cursorOf(rs), phase:phaseOf(rs), next:'observe で現在の状態を確認します。時間進行・売買は P1 以降です', notes:['開始状態: 市場開始の足は、最初の → まで未公開です','M5は、次のバケットの最初のM1が公開された時に確定します'] } }, true);
+}
+function opObserve(req){
+  if(!appReady()) throw bad('APP_LOADING', 'アプリの読み込み中です');
+  const s = aip.session;
+  if(!s) throw bad('SESSION_REQUIRED', 'セッションがありません。先に start してください');
+  if(req.session_id===undefined) throw bad('SESSION_REQUIRED', 'session_id を指定してください', { session_id:s.id });
+  if(req.session_id !== s.id) throw bad('SESSION_UNKNOWN', 'session_id が、現在のセッションと違います', { session_id:s.id });
+  if(!sessionAlive()) throw bad('SESSION_LOST', 'セッションが、AI練習の外で置き換えられたか、失われました。start からやり直してください');
+  const rs = s.rs;
+  if(replayReviewLocked(rs) || rs.answerRevealed === true) throw bad('PHASE_REVIEW', 'Review(答え合わせ)以降は、初見の観察を返しません');
+  if(!rs.use1m || !rs.oneMin || !rs.oneMin[rs.cursor1mIdx]) throw bad('M1_NOT_LOADED', '1分足モードではありません');
+  const cursor = cursorOf(rs);
+  if(s.observed > 0 || req.expected_cursor !== undefined){
+    if(req.expected_cursor === undefined) throw bad('EXPECTED_CURSOR_REQUIRED', '2回目以降の observe には expected_cursor が必要です', { cursor });
+    if(req.expected_cursor !== cursor) throw bad('CURSOR_MISMATCH', 'expected_cursor が、実際の cursor と違います', { expected:req.expected_cursor, actual:cursor });
+  }
+  let shrink = { m1:req.args.m1_bars, m5:req.args.m5_bars }, text = null, obs = null; const seq0 = aip.seq;
+  for(let i=0; i<12; i++){
+    obs = buildObservation(rs, req.args, shrink);
+    aip.seq = seq0; text = JSON.stringify(respond(req, true, { result:obs })); aip.seq = seq0; // 大きさの確認だけ(seq は、最後の1回だけ進める)
+    if(bytesOf(text) <= LIM.RESP_BYTES) break;
+    if(shrink.m1===0 && shrink.m5===0) break;
+    shrink = { m1:Math.floor(shrink.m1/2), m5:Math.floor(shrink.m5/2) };
+  }
+  if(bytesOf(text) > LIM.RESP_BYTES) throw bad('RESPONSE_TOO_LARGE', '応答が上限を超えます。sections・indicators・econ_window を減らしてください', { limit:LIM.RESP_BYTES });
+  s.observed++;
+  return respond(req, true, { result:obs });
+}
+
+/* ---------- 入口 ---------- */
+async function handle(text){
+  const t0 = performance.now(); let resp = null, req = null, replayed = false;
+  try{
+    req = parseRequest(text);
+    if(!aip.locked) throw bad('AI_MODE_OFF', 'このブラウザは、AIモードではありません(人間用のアプリは変更しません)');
+    const j = aip.journal.get(req.request_id);
+    if(j){
+      if(j.canon !== req.canon) throw bad('REQUEST_ID_CONFLICT', '同じ request_id で、内容が違う要求です', { request_id:req.request_id });
+      const o = JSON.parse(j.text); o.replayed = true; o.original_seq = o.seq; o.seq = ++aip.seq; resp = o; replayed = true;
+    } else {
+      if(aip.busy) throw bad('BUSY', '前のコマンドを処理中です。終わってから送ってください');
+      aip.busy = true;
+      try{
+        resp = req.op==='status' ? opStatus(req) : req.op==='start' ? await opStart(req) : opObserve(req);
+        if(resp.ok){ aip.journal.set(req.request_id, { canon:req.canon, text:JSON.stringify(resp) }); if(aip.journal.size > LIM.JOURNAL_MAX) aip.journal.delete(aip.journal.keys().next().value); }
+      } finally { aip.busy = false; }
+    }
+  }catch(e){ resp = errorOf(e, req || (e instanceof AipError ? { request_id:e.requestId || null, op:e.opName || null } : null)); }
+  const out = JSON.stringify(resp), ms = performance.now() - t0;
+  aip.lastText = out; aip.lastMeta = 'seq='+resp.seq+' ok='+resp.ok+' '+bytesOf(out)+'バイト '+ms.toFixed(1)+'ms'+(replayed ? ' (同じ request_id の再送: 保存済みの応答)' : '');
+  aip.history.unshift({ seq:resp.seq, op:resp.op, request_id:resp.request_id, ok:resp.ok, code:resp.ok ? '' : resp.error.code, bytes:bytesOf(out), ms:+ms.toFixed(1), replayed });
+  if(aip.history.length > LIM.HISTORY_MAX) aip.history.length = LIM.HISTORY_MAX;
+  try{ uiRefresh(); }catch(e){}
+  return out;
+}
+
+/* ---------- 画面(AIモード中は、これだけ) ---------- */
+const STYLE = 'font:13px/1.55 -apple-system,"Hiragino Sans","Noto Sans JP",sans-serif;color:#e6e6e6;max-width:1100px;margin:0 auto;padding:14px;';
+const BOX = 'background:#161a22;border:1px solid #2c3442;border-radius:8px;padding:10px 12px;margin:0 0 10px;';
+const MONO = 'font:12px/1.5 ui-monospace,Menlo,Consolas,monospace;';
+const EXAMPLES = '{"schema":"ai_practice_v1","request_id":"req-001","op":"status"}\n\n'
+ + '{"schema":"ai_practice_v1","request_id":"req-002","op":"start","args":{"market":"NY","date":"2026-07-24"}}\n\n'
+ + '{"schema":"ai_practice_v1","request_id":"req-003","session_id":"(startの応答の session_id)","op":"observe"}\n\n'
+ + '{"schema":"ai_practice_v1","request_id":"req-004","session_id":"(同じ)","expected_cursor":"(直前の応答の cursor)","op":"observe","args":{"m1_bars":60,"m5_bars":120}}';
+function uiRender(){
+  const app = document.getElementById('app'); if(!app) return;
+  if(document.getElementById('aipRoot')){ uiRefresh(); return; }
+  app.style.maxWidth = 'none';
+  app.innerHTML = `<div id="aipRoot" style="${STYLE}">
+  <div style="${BOX}"><div style="font-size:16px;font-weight:700;">AI練習 <span style="font-weight:400;color:#9aa4b2;font-size:12px;">${esc(BUILD)}</span></div>
+  <div style="color:#9aa4b2;font-size:12px;margin-top:2px;">このブラウザは AIモード です。入力欄にJSONを貼り付けて「実行」を押すと、応答欄にJSONが出ます。P0 の操作は status / start / observe だけです(時間を進める・売買する操作は、まだありません)。</div></div>
+  <div id="aipStatus" style="${BOX}${MONO}"></div>
+  <div style="${BOX}"><label for="aipReq" style="font-weight:600;">要求(JSON)</label>
+  <textarea id="aipReq" spellcheck="false" style="${MONO}width:100%;height:150px;margin:6px 0;background:#0e1117;color:#e6e6e6;border:1px solid #2c3442;border-radius:6px;padding:8px;box-sizing:border-box;" placeholder='{"schema":"ai_practice_v1","request_id":"req-001","op":"status"}'></textarea>
+  <button id="aipRun" type="button" style="padding:6px 18px;font-weight:600;cursor:pointer;">実行</button>
+  <button id="aipClear" type="button" style="padding:6px 12px;margin-left:6px;cursor:pointer;">入力を消す</button>
+  <span style="color:#9aa4b2;font-size:11px;margin-left:8px;">(Ctrl / ⌘ + Enter でも実行)</span></div>
+  <div style="${BOX}"><div style="font-weight:600;">応答(JSON) <span id="aipRespMeta" style="font-weight:400;color:#9aa4b2;font-size:11px;"></span> <button id="aipCopy" type="button" style="margin-left:8px;cursor:pointer;">コピー</button></div>
+  <pre id="aipResp" data-seq="" data-ok="" style="${MONO}white-space:pre-wrap;word-break:break-all;max-height:420px;overflow:auto;background:#0e1117;border:1px solid #2c3442;border-radius:6px;padding:8px;margin:6px 0 0;user-select:text;"></pre></div>
+  <div style="${BOX}"><div style="font-weight:600;">直近の要求</div><div id="aipHist" style="${MONO}margin-top:4px;color:#c8d0dc;"></div></div>
+  <div style="${BOX}"><div style="font-weight:600;">コマンド例(値は仮)</div><pre style="${MONO}white-space:pre-wrap;margin:6px 0 0;color:#c8d0dc;">${esc(EXAMPLES)}</pre>
+  <div style="color:#9aa4b2;font-size:11px;margin-top:6px;">解除: このブラウザのサイトデータ(localStorage / IndexedDB)を削除すると、AIモードが外れます(アプリ内には、解除の操作はありません)。</div></div></div>`;
+  document.getElementById('aipRun').addEventListener('click', uiRun);
+  document.getElementById('aipClear').addEventListener('click', ()=>{ document.getElementById('aipReq').value = ''; });
+  document.getElementById('aipCopy').addEventListener('click', async ()=>{ const t = aip.lastText || ''; try{ await navigator.clipboard.writeText(t); }catch(e){ const r = document.getElementById('aipResp'); const sel = window.getSelection(), rg = document.createRange(); rg.selectNodeContents(r); sel.removeAllRanges(); sel.addRange(rg); } });
+  uiRefresh();
+}
+async function uiRun(){
+  const ta = document.getElementById('aipReq'), btn = document.getElementById('aipRun'); if(!ta || !btn || btn.disabled) return;
+  btn.disabled = true; btn.textContent = '実行中…';
+  try{ await handle(ta.value); } finally { btn.disabled = false; btn.textContent = '実行'; uiRefresh(); }
+}
+function uiRefresh(){
+  const st = document.getElementById('aipStatus'); if(!st) return;
+  const sv = sessionView();
+  st.innerHTML = `AIモード: <b>ON</b> / 準備: <b>${appReady() ? '完了' : '読み込み中'}</b> / セッション: <b id="aipSid">${esc(sv.session_id || '(なし)')}</b> / phase: <b id="aipPhase">${esc(sv.phase)}</b> / cursor: <b id="aipCursor">${esc(sv.cursor || '-')}</b> / seq: <b id="aipSeq">${aip.seq}</b>`;
+  const rp = document.getElementById('aipResp'); if(rp){ if(rp.textContent !== aip.lastText){ rp.textContent = aip.lastText; } rp.setAttribute('data-seq', aip.history[0] ? String(aip.history[0].seq) : ''); rp.setAttribute('data-ok', aip.history[0] ? String(aip.history[0].ok) : ''); }
+  const rm = document.getElementById('aipRespMeta'); if(rm) rm.textContent = aip.lastMeta;
+  const h = document.getElementById('aipHist'); if(h) h.innerHTML = aip.history.length ? aip.history.slice(0, 10).map(x=> `#${x.seq} ${esc(x.op || '-')} ${esc(x.request_id || '-')} ${x.ok ? 'OK' : esc(x.code)} ${x.bytes}B ${x.ms}ms`).join('<br>') : '(まだありません)';
+}
+
+/* ---------- 準備画面(?ai_mode=setup。人間が、AI専用プロファイルで一度だけ使う) ---------- */
+async function setupCheck(){
+  const out = { ok:true, lines:[] }; const L = (ok, t)=>{ out.lines.push({ ok, t }); if(ok===false) out.ok = false; };
+  try{
+    const dr = await dataReadiness();
+    L(!!dr.m5, '5分足データ: ' + (dr.m5 ? (dr.m5.min_date+' 〜 '+dr.m5.max_date) : '未読み込み'));
+    L(!!dr.m1, '1分足データ: ' + (dr.m1 ? (dr.m1.min_date+' 〜 '+(dr.m1.max_date || '?')) : '未読み込み(AI練習に必須)'));
+    L(webPref.loaded===true && webPref.obsShow!==false, '所感表示: ' + (webPref.obsShow===false ? 'OFF(ONにしてから)' : 'ON'));
+    L(null, '経済指標(みんかぶ): ' + (Array.isArray(state.econEvents) ? state.econEvents.length : 0) + '件' + ((typeof DEFAULT_ECON_EVENTS_SAMPLE!=='undefined' && sameJson(state.econEvents, DEFAULT_ECON_EVENTS_SAMPLE)) ? '(既定のサンプル。根拠には使いません)' : ''));
+    L(null, '経済指標(MQL5): ' + (Array.isArray(state.mql5Events) ? state.mql5Events.length : 0) + '件');
+    L(null, '祝日: ' + (Array.isArray(state.holidays) ? state.holidays.length : 0) + '件' + ((typeof DEFAULT_HOLIDAYS_SAMPLE!=='undefined' && sameJson(state.holidays, DEFAULT_HOLIDAYS_SAMPLE)) ? '(既定のサンプル。根拠には使いません)' : ''));
+    const nRec = Array.isArray(state.records) ? state.records.length : 0, nRun = Array.isArray(state.replayPracticeRuns) ? state.replayPracticeRuns.length : 0;
+    L(nRec===0 && nRun===0 ? true : null, '人間用の記録: 記録 '+nRec+'件 / 練習Run '+nRun+'件' + ((nRec||nRun) ? ' ← このブラウザに、人間用のデータがあります。AI専用の別プロファイルで行ってください' : ''));
+  }catch(e){ L(false, '確認中にエラー: '+String(e && e.message || e)); }
+  return out;
+}
+function setupRender(){
+  const app = document.getElementById('app'); if(!app) return;
+  if(document.getElementById('aipSetup')){ return; }
+  app.style.maxWidth = 'none';
+  app.innerHTML = `<div id="aipSetup" style="${STYLE}">
+  <div style="${BOX}"><div style="font-size:16px;font-weight:700;">AIモードの準備 <span style="font-weight:400;color:#9aa4b2;font-size:12px;">${esc(BUILD)}</span></div>
+  <div style="color:#c8d0dc;margin-top:6px;">このブラウザを <b>AI専用</b> にします。実行すると、このブラウザでは通常のタブ(チャート・予習・答え合わせ・記録・設定など)が使えなくなり、AI練習の画面だけが開きます。<b>戻すには、このブラウザのサイトデータを削除します</b>(アプリ内に解除の操作はありません)。</div>
+  <ul style="color:#c8d0dc;margin:8px 0 0 18px;padding:0;"><li>人間用のブラウザ(普段のプロファイル)では、実行しないでください。必ず、AI専用の別プロファイルで。</li><li>先に、このプロファイルで、通常の画面から 5分足・1分足のCSV、(必要なら)経済指標・祝日を読み込んでおいてください。</li><li>AI専用のブラウザの Backup は、人間用のアプリに取り込まないでください(AIのRunが混ざります)。</li></ul></div>
+  <div style="${BOX}"><button id="aipChk" type="button" style="padding:6px 16px;cursor:pointer;">準備を確認する</button><div id="aipChkOut" style="${MONO}margin-top:8px;"></div></div>
+  <div style="${BOX}"><label for="aipPhrase" style="font-weight:600;">確認(「${esc(SETUP_PHRASE)}」と入力)</label><br><input id="aipPhrase" type="text" autocomplete="off" style="${MONO}width:260px;margin:6px 6px 0 0;padding:6px;background:#0e1117;color:#e6e6e6;border:1px solid #2c3442;border-radius:6px;"><button id="aipGo" type="button" disabled style="padding:6px 16px;cursor:pointer;">AI専用にする</button><div id="aipGoMsg" style="color:#ffb74d;margin-top:6px;"></div></div></div>`;
+  const upd = ()=>{ const ok = aip.setup.checked && aip.setup.checked.ok && document.getElementById('aipPhrase').value.trim() === SETUP_PHRASE; document.getElementById('aipGo').disabled = !ok; };
+  document.getElementById('aipPhrase').addEventListener('input', upd);
+  document.getElementById('aipChk').addEventListener('click', async ()=>{ const o = document.getElementById('aipChkOut'); o.textContent = '確認中…'; aip.setup.checked = await setupCheck(); o.innerHTML = aip.setup.checked.lines.map(x=> `<div style="color:${x.ok===true ? '#81c784' : x.ok===false ? '#ff8a80' : '#c8d0dc'};">${x.ok===true ? '✓' : x.ok===false ? '✗' : '・'} ${esc(x.t)}</div>`).join('') + `<div style="margin-top:6px;font-weight:600;color:${aip.setup.checked.ok ? '#81c784' : '#ff8a80'};">${aip.setup.checked.ok ? '必須の項目は、そろっています' : '✗ の項目を直してから、もう一度確認してください'}</div>`; upd(); });
+  document.getElementById('aipGo').addEventListener('click', ()=>{ if(!(aip.setup.checked && aip.setup.checked.ok) || document.getElementById('aipPhrase').value.trim() !== SETUP_PHRASE) return; try{ window.localStorage.setItem(LOCK_KEY, '1'); }catch(e){ document.getElementById('aipGoMsg').textContent = 'このブラウザでは、設定を保存できませんでした: '+e; return; } window.location.replace(window.location.pathname); });
+}
+
+/* ---------- AIモードの固定(練習以外の画面・キー・貼り付け・ドロップを使えなくする) ---------- */
+function installLock(){
+  window.render = function(){ uiRender(); };            // 既存の render(人間用の画面)は、呼ばない
+  window.setView = function(){ return; };                // 画面の切り替えは、全て無効
+  try{ state.view = 'aiPractice'; }catch(e){}
+  ['keydown','keyup','keypress','paste','drop','dragover','dragenter'].forEach(type=> window.addEventListener(type, ev=>{
+    if(type==='drop' || type==='dragover' || type==='dragenter') ev.preventDefault();
+    if(type==='keydown' && ev.target && ev.target.id==='aipReq' && (ev.ctrlKey || ev.metaKey) && ev.key==='Enter'){ ev.preventDefault(); uiRun(); } // 入力欄の Ctrl/⌘+Enter だけは、ここで処理する
+    ev.stopImmediatePropagation();
+  }, true)); // 既存のキー・貼り付けの処理(document側)へ、届かせない。入力欄の通常の入力は、そのまま動く
+  window.addEventListener('beforeunload', ()=>{}, false);
+  if(document.readyState==='loading') document.addEventListener('DOMContentLoaded', uiRender); else uiRender();
+}
+if(LOCKED){ installLock(); }
+else if(SETUP){ window.render = function(){ setupRender(); }; if(document.readyState==='loading') document.addEventListener('DOMContentLoaded', setupRender); else setupRender(); }
+
+window.aiPractice = Object.freeze({ handle:(t)=> handle(t), build:BUILD, schema:SCHEMA, limits:Object.freeze(Object.assign({}, LIM)), locked:LOCKED });
+})();
+</script>
 </body>
 </html>
