@@ -37944,10 +37944,13 @@ load().then(()=>{
      判定が終わるまでの覆いは、<body> 直後の早期ガード(別ブロック aiPracticeP0Guard)が受け持つ(このブロックが届く前に、人間用の最初の描画が走るため)。
      準備画面: 人間用データ(判定表 OK_KEYS / HUMAN_LABELS。初期サンプルは内容一致のときだけ許可)があれば拒否。書き込みは読み戻して確認。片方だけ成功した時は「やり直す / 取り消す」。
      遷移は location.reload()(キャッシュの古い版を使わない)。status と画面に origin(file:// は警告)。既存データの自動削除は、しない。
+   [P0.1 改訂(2026-12-31-03)] ① 「保存をやり直す」も、書く前と書いた後に、人間用データを再確認する(別のタブが、確認と書き込みの間に保存した場合に備える)。見つかれば、この操作で書いた印だけを消して、AI専用にしない。
+     ② 通常画面のまま開いている別のタブは、別のタブで AI専用にされたら(storage イベント / BroadcastChannel)、操作できなくする(再読み込みはしない=印の書き直しと競合しないため)。
+     ③ 復旧案内: 別のブラウザ・別のプロファイル・別のアドレスでは、この保存領域を見ることも、Backup を取ることもできない、と明記。人間用のブラウザは、サイトデータを削除しない。
    ============================================================ */
 (function(){
 'use strict';
-const SCHEMA = 'ai_practice_v1', BUILD = 'v0.6.5-P0.1 (2026-12-31-02)', LOCK_KEY = 'ai_mode_lock_v1', LOCK_DB = 'tenkan_ai_lock_v1', LOCK_STORE = 'lock', HUMAN_DB = 'tenkan_log_db', HUMAN_STORE = 'kv', SETUP_PHRASE = 'AI専用にする';
+const SCHEMA = 'ai_practice_v1', BUILD = 'v0.6.5-P0.1 (2026-12-31-03)', LOCK_KEY = 'ai_mode_lock_v1', LOCK_DB = 'tenkan_ai_lock_v1', LOCK_STORE = 'lock', HUMAN_DB = 'tenkan_log_db', HUMAN_STORE = 'kv', SETUP_PHRASE = 'AI専用にする';
 const LIM = { REQ_BYTES:16384, DEPTH:8, RESP_BYTES:65536, M1_DEF:60, M1_MAX:300, M5_DEF:120, M5_MAX:576, JOURNAL_MAX:100, HISTORY_MAX:30, REF_MAX_BARS:96, ECON_MAX:100, ECON_BEFORE_DEF:360, ECON_AFTER_DEF:720, ECON_MIN_MAX:1440 };
 const OPS = ['status','start','observe'];
 const SECTIONS = ['account','m1','m5','indicators','ref_window','econ','holiday'];
@@ -38342,7 +38345,7 @@ function uiRefresh(){
   const st = document.getElementById('aipStatus'); if(!st) return;
   const sv = sessionView();
   st.innerHTML = `AIモード: <b>ON</b> / 準備: <b>${appReady() ? '完了' : '読み込み中'}</b> / セッション: <b id="aipSid">${esc(sv.session_id || '(なし)')}</b> / phase: <b id="aipPhase">${esc(sv.phase)}</b> / cursor: <b id="aipCursor">${esc(sv.cursor || '-')}</b> / seq: <b id="aipSeq">${aip.seq}</b>`
-    + (()=>{ const o = originInfo(), m = x=> x==='locked' ? '✓' : '✗('+x+')'; return `<div id="aipLock" style="color:${lockInfo.partial ? '#ffb74d' : '#9aa4b2'};margin-top:4px;">ロックの印: localStorage ${m(lockInfo.ls)} / IndexedDB ${m(lockInfo.idb)}${lockInfo.partial ? ' ← 片方だけです。AIモードは維持しています(サイトデータを削除して、準備画面からやり直すと、解消します)' : ''} / origin: <span id="aipOrigin">${esc(o.origin)}</span>${o.kind==='file' ? ' <b style="color:#ffb74d;">← file:// は、全てのファイルが同じ保存領域です。AI専用には、別オリジンの http(s) を使ってください</b>' : ''}</div>`; })();
+    + (()=>{ const o = originInfo(), m = x=> x==='locked' ? '✓' : '✗('+x+')'; return `<div id="aipLock" style="color:${lockInfo.partial ? '#ffb74d' : '#9aa4b2'};margin-top:4px;">ロックの印: localStorage ${m(lockInfo.ls)} / IndexedDB ${m(lockInfo.idb)}${lockInfo.partial ? ' ← 片方だけです。AIモードは維持しています(このブラウザに人間用データが無い場合は、サイトデータを削除して、準備画面からやり直すと、解消します)' : ''} / origin: <span id="aipOrigin">${esc(o.origin)}</span>${o.kind==='file' ? ' <b style="color:#ffb74d;">← file:// は、全てのファイルが同じ保存領域です。AI専用には、別オリジンの http(s) を使ってください</b>' : ''}</div>`; })();
   const rp = document.getElementById('aipResp'); if(rp){ if(rp.textContent !== aip.lastText){ rp.textContent = aip.lastText; } rp.setAttribute('data-seq', aip.history[0] ? String(aip.history[0].seq) : ''); rp.setAttribute('data-ok', aip.history[0] ? String(aip.history[0].ok) : ''); }
   const rm = document.getElementById('aipRespMeta'); if(rm) rm.textContent = aip.lastMeta;
   const h = document.getElementById('aipHist'); if(h) h.innerHTML = aip.history.length ? aip.history.slice(0, 10).map(x=> `#${x.seq} ${esc(x.op || '-')} ${esc(x.request_id || '-')} ${x.ok ? 'OK' : esc(x.code)} ${x.bytes}B ${x.ms}ms`).join('<br>') : '(まだありません)';
@@ -38437,26 +38440,77 @@ function setupRender(){
   $('aipGo').addEventListener('click', setupGo);
 }
 function setupMsg(t, acts){ const m = document.getElementById('aipGoMsg'), a = document.getElementById('aipGoActs'); if(m) m.textContent = t || ''; if(a){ a.innerHTML = ''; (acts || []).forEach(x=>{ const b = document.createElement('button'); b.type = 'button'; b.id = x.id; b.textContent = x.label; b.style.cssText = 'padding:6px 14px;margin-right:8px;cursor:pointer;'; b.addEventListener('click', x.fn); a.appendChild(b); }); } }
-let goBusy = false;
+/* 準備の書き込み。この操作で書いた印(tx)だけを、取り消しの対象にする。人間用データは、削除しない */
+const tx = { ls:false, idb:false, busy:false };
+async function humanGuard(){ // 人間用データが無いことを、確認する(null = 無い / 文字列 = 理由。確認できない時も、理由を返す = 書かない側に倒す)
+  const sc = await scanHumanData();
+  if(sc.error) return '人間用データを確認できませんでした('+sc.error+')';
+  if(!sc.ok) return '人間用データが見つかりました: ' + sc.found.slice(0, 8).map(f=> f.label+'('+f.why+')').join(' / ') + (sc.found.length>8 ? ' ほか'+(sc.found.length-8)+'件' : '');
+  return null;
+}
+async function rollbackTx(){ // この操作で書いた印だけを消す。戻り値: 全部消せたか
+  let a = true, b = true;
+  if(tx.ls){ a = lsDel(); if(a) tx.ls = false; }
+  if(tx.idb){ b = await idbDel(); if(b) tx.idb = false; }
+  return a && b;
+}
+async function undoAct(){ if(tx.busy) return; tx.busy = true; try{ const a = lsDel(), b = await idbDel(); if(a && b){ tx.ls = false; tx.idb = false; setupMsg('取り消しました。このブラウザは、通常のままです。'); } else { setupMsg('取り消せませんでした(localStorage: '+(a ? '消去済み' : '残っています')+' / IndexedDB: '+(b ? '消去済み' : '残っています')+')。このページを閉じると、AIモードで開きます。人間用データが無いブラウザなら、サイトデータを削除してください(人間用データがある場合は、削除しないでください)。'); } } finally{ tx.busy = false; } }
+async function setupAbort(why){ // 書く前・書いた後の確認で、人間用データを見つけた(または確認できなかった) → この操作で書いた印を消して、AI専用にしない
+  const ok = await rollbackTx();
+  if(ok) setupMsg('AI専用にしませんでした。' + why + '。この操作で書いたロックの印は、消しました(このブラウザは、通常のままです)。人間用データは、削除していません。AI専用には、別のオリジン + 専用のブラウザプロファイルを使ってください。');
+  else setupMsg('AI専用にしません。' + why + '。ただし、この操作で書いたロックの印を、消せませんでした(localStorage: '+(tx.ls ? '残っています' : '消去済み')+' / IndexedDB: '+(tx.idb ? '残っています' : '消去済み')+')。このまま閉じると、次に開いた時は、AIモードになります(人間用データは、削除されていません)。「取り消す」を押してください。サイトデータは、削除しないでください(人間用データも消えます)。', [ { id:'aipUndo', label:'取り消す', fn:undoAct } ]);
+}
+async function setupCommit(){ // 準備の実行(最初の実行と「保存をやり直す」の、共通の経路)
+  try{
+    setupMsg('人間用データを、もう一度確認しています…');
+    const why0 = await humanGuard(); if(why0){ await setupAbort(why0); return; } // 書く直前に、毎回確認する(やり直しの時も)
+    const l0 = lsGet().s, i0 = (await idbRead()).s; // 書く前の印(この操作で書いた印かどうかを、見分けるため)
+    const a = (l0==='locked') || lsPut(), b = (i0==='locked') || await idbPut();
+    const r1 = lsGet().s==='locked', r2 = (await idbRead()).s==='locked'; // 書いた後に、読み戻して確かめる
+    if(r1 && l0!=='locked') tx.ls = true; if(r2 && i0!=='locked') tx.idb = true;
+    lockNotify(); // 通常画面のまま開いている別のタブへ(storage イベントが届かない時のため)
+    const why1 = await humanGuard(); if(why1){ await setupAbort(why1); return; } // 書いた後に、もう一度(確認と書き込みの間に、別のタブが保存した場合)
+    if(a && b && r1 && r2){ setupMsg('AI専用にしました。再読み込みします…'); window.location.reload(); return; } // reload は、キャッシュの古い版を使わず、サーバーに確認する
+    partialPanel(r1, r2);
+  }catch(e){ await setupAbort('予期しないエラー: '+nameOf(e)); }
+}
 async function setupGo(){
-  if(goBusy) return; const ph = document.getElementById('aipPhrase'); if(!(aip.setup.checked && aip.setup.checked.ok) || !ph || ph.value.trim() !== SETUP_PHRASE) return;
-  goBusy = true; document.getElementById('aipGo').disabled = true;
+  if(tx.busy) return; const ph = document.getElementById('aipPhrase'); if(!(aip.setup.checked && aip.setup.checked.ok) || !ph || ph.value.trim() !== SETUP_PHRASE) return;
+  tx.busy = true; document.getElementById('aipGo').disabled = true;
   try{
     setupMsg('もう一度確認しています…');
     const sc = await setupCheck(); aip.setup.checked = sc; // 実行の直前に、もう一度(この間に、人間用データが増えていないか)
     if(!sc.ok){ setupMsg('実行を取りやめました。「準備を確認する」の結果(✗)を、確認してください: ' + sc.lines.filter(x=> x.ok===false).map(x=> x.t).join(' / ')); return; }
-    const a = lsPut(), b = await idbPut();
-    const r1 = lsGet().s==='locked', r2 = (await idbRead()).s==='locked'; // 書いた後に、読み戻して確かめる
-    if(a && b && r1 && r2){ setupMsg('AI専用にしました。再読み込みします…'); window.location.reload(); return; } // reload は、キャッシュの古い版を使わず、サーバーに確認する
-    partialPanel(r1, r2);
-  }finally{ goBusy = false; }
+    tx.ls = false; tx.idb = false;
+    await setupCommit();
+  }finally{ tx.busy = false; }
 }
 function partialPanel(lsOk, idbOk){
   if(!lsOk && !idbOk){ setupMsg('このブラウザでは、ロックの印を保存できませんでした(localStorage も IndexedDB も保存できません)。AI専用にはなっていません。Cookie・サイトデータの設定(プライベートブラウズ・拡張機能)を確認してください。'); return; }
   const who = (ok)=> ok ? '保存済み' : '保存できていません';
-  setupMsg('ロックの印が、片方だけ保存されました(localStorage: '+who(lsOk)+' / IndexedDB: '+who(idbOk)+')。この状態で閉じても、次に開いた時は、AIモードのままです(欠けた印は、自動で書き直します)。確実にするには「保存をやり直す」、やめるなら「取り消す」を押してください。', [
-    { id:'aipRetry', label:'保存をやり直す', fn: async ()=>{ const a = (lsGet().s==='locked') || lsPut(), b = ((await idbRead()).s==='locked') || await idbPut(); const r1 = lsGet().s==='locked', r2 = (await idbRead()).s==='locked'; if(a && b && r1 && r2){ setupMsg('AI専用にしました。再読み込みします…'); window.location.reload(); } else partialPanel(r1, r2); } },
-    { id:'aipUndo', label:'取り消す', fn: async ()=>{ const a = lsDel(), b = await idbDel(); if(a && b){ setupMsg('取り消しました。このブラウザは、通常のままです。'); } else { setupMsg('取り消せませんでした(localStorage: '+(a ? '消去済み' : '残っています')+' / IndexedDB: '+(b ? '消去済み' : '残っています')+')。このページを閉じると、AIモードで開きます。人間用データが無いブラウザなら、サイトデータを削除してください(人間用データがある場合は、削除しないでください)。'); } } } ]);
+  setupMsg('ロックの印が、片方だけ保存されました(localStorage: '+who(lsOk)+' / IndexedDB: '+who(idbOk)+')。この状態で閉じても、次に開いた時は、AIモードのままです(欠けた印は、自動で書き直します)。確実にするには「保存をやり直す」(人間用データを、もう一度確認してから、書き直します)、やめるなら「取り消す」を押してください。', [
+    { id:'aipRetry', label:'保存をやり直す', fn: ()=>{ if(tx.busy) return; tx.busy = true; setupCommit().finally(()=>{ tx.busy = false; }); } },
+    { id:'aipUndo', label:'取り消す', fn:undoAct } ]);
+}
+
+/* ---------- 別のタブ: 通常画面のまま開いているタブが、別のタブの AI専用化を知ったら、そのタブを使えなくする ---------- */
+let bc = null;
+function lockNotify(){ try{ if(bc) bc.postMessage('locked'); }catch(e){} }
+function showStale(){ // 再読み込みは、しない(印の書き直し・取り消しと、競合しないため)。覆って、操作を止めるだけ
+  if(aip.locked || document.getElementById('aipStale') || document.getElementById('aipGuardMsg')) return;
+  const m = document.createElement('div'); m.id = 'aipStale';
+  m.setAttribute('style', 'position:fixed;left:0;top:0;right:0;bottom:0;overflow:auto;padding:20px;background:#0b0d10;color:#e6e6e6;font:14px/1.7 -apple-system,"Hiragino Sans","Noto Sans JP",sans-serif;z-index:2147483646;');
+  m.innerHTML = `<div style="max-width:760px;margin:0 auto;"><div style="font-size:18px;font-weight:700;color:#ffb74d;">別のタブで、このブラウザを AI専用にする操作が、行われました</div>
+  <div style="margin-top:8px;">このタブは、人間用データを、保存し続けないように、操作できなくしました。このタブを<b>閉じる</b>か、<b>再読み込み</b>してください(AI専用になっていれば AIモードで、ならなかった場合は通常の画面で開きます)。</div>
+  <div style="margin-top:12px;"><button id="aipStaleReload" type="button" style="padding:6px 16px;cursor:pointer;">再読み込みする</button></div></div>`;
+  (document.body || document.documentElement).appendChild(m);
+  const stale = ev=>{ const t = ev.target; if(ev.type==='drop' || ev.type==='dragover' || ev.type==='dragenter') ev.preventDefault(); ev.stopImmediatePropagation(); // 覆いの上の操作も含めて、人間用の既存の処理へは、届かせない
+    if(t && t.closest && t.closest('#aipStaleReload') && (ev.type==='click' || (ev.type==='keydown' && (ev.key==='Enter' || ev.key===' ')))) window.location.reload(); }; // 「再読み込みする」だけは、ここで処理する
+  ['click','dblclick','mousedown','pointerdown','touchstart','keydown','keyup','keypress','paste','drop','dragover','dragenter','contextmenu'].forEach(t=> window.addEventListener(t, stale, true));
+}
+function watchOtherTabs(){
+  try{ window.addEventListener('storage', ev=>{ if(ev.key===LOCK_KEY && ev.newValue==='1') showStale(); }); }catch(e){}
+  try{ bc = new BroadcastChannel(LOCK_DB); bc.onmessage = ev=>{ if(ev.data==='locked') showStale(); }; }catch(e){ bc = null; }
 }
 
 /* ---------- 判定できない時の、復旧案内(通常画面は開かない) ---------- */
@@ -38466,9 +38520,10 @@ function showRecovery(ls, idb){
   m.setAttribute('style', 'position:fixed;left:0;top:0;right:0;bottom:0;overflow:auto;padding:20px;background:#0b0d10;color:#e6e6e6;font:14px/1.7 -apple-system,"Hiragino Sans","Noto Sans JP",sans-serif;z-index:2147483647;');
   const d = x=> x.s==='error' ? '読み出せません('+esc(x.e || '?')+')' : x.s==='odd' ? '値が不正です' : x.s==='clear' ? 'ロックなし' : x.s==='locked' ? 'ロック済み' : '確認中';
   m.innerHTML = `<div style="max-width:760px;margin:0 auto;"><div style="font-size:18px;font-weight:700;color:#ffb74d;">AIモードかどうかを、確認できません</div>
-  <div style="margin-top:8px;">ロックの印を読み出せないか、値が不正です。AI専用のブラウザを、誤って通常画面で使わないために、確認できるまで<b>通常画面は開きません</b>。</div>
+  <div style="margin-top:8px;">この<b>ブラウザ(プロファイル)</b>の、この<b>アドレス(配信元)</b>の保存領域から、AIモードの印を、正しく読み出せません。AI専用のブラウザを、誤って通常画面で使わないために、確認できるまで<b>通常画面は開きません</b>。保存データは、削除していません。</div>
   <div style="${BOX}margin-top:10px;${MONO}">localStorage: ${d(ls)}<br>IndexedDB: ${d(idb)}<br>配信元(origin): ${esc(originInfo().origin)}</div>
-  <div style="margin-top:6px;"><b>対処</b><ol style="margin:4px 0 0 20px;padding:0;"><li>このサイトの Cookie・サイトデータを、許可してください(ブラウザの設定・プライベートブラウズ・拡張機能で、ブロックされていることがあります)。</li><li>同じサイトを開いている他のタブを閉じて、「もう一度確認する」を押してください。</li><li>直らない場合: <b>AI専用のブラウザ</b>なら、サイトデータを削除し、準備画面(<code>?ai_mode=setup</code>)から、やり直してください。<b>人間用のブラウザ</b>で出た場合は、サイトデータを削除しないでください(人間用データが消えます)。先に、別のブラウザ・別のオリジンで開いて、Backup を取ってください。</li></ol></div>
+  <div id="aipRecoveryScope" style="${BOX}margin-top:10px;border-color:#ffb74d;"><b>この画面は、今開いている「このブラウザ・このアドレス」の保存領域についてです。</b>別のブラウザ・別のプロファイル・別のアドレス(ホスト名・ポート・http と https の違いを含む)で開いても、ここにある保存データ(人間用データ・AIモードの印)は、見えません。取り出すことも、Backup を取ることも、できません。別の場所で開いても、この状態の確認や復旧の代わりにはなりません。</div>
+  <div style="margin-top:6px;"><b>対処</b><ol style="margin:4px 0 0 20px;padding:0;"><li>この<b>同じブラウザ・同じアドレス</b>で、Cookie・サイトデータを許可してください(ブラウザの設定・プライベートブラウズ・拡張機能で、ブロックされていることがあります)。</li><li>同じサイトを開いている他のタブ・ウィンドウを閉じて、「もう一度確認する」を押してください。</li><li>直らない時は、サイトデータを削除する前に、このブラウザが<b>人間用</b>か<b>AI専用</b>かを確認してください。<ul style="margin:4px 0 0 18px;padding:0;"><li><b>人間用のブラウザ(練習Run・記録・矢印・お絵かき・所感などを、このアドレスで使ってきた)、または分からない場合</b>: サイトデータを、<b>削除しないでください</b>(人間用データが消え、元に戻せません)。1・2 で原因を取り除き、「もう一度確認する」で通常画面が開いたら、<b>その画面で</b> Backup を取ってください。原因を取り除けない場合は、ここで止めてください。</li><li><b>AI専用のブラウザ</b>(人間用データが無いと、確実に分かる場合だけ): サイトデータを削除し、準備画面(<code>?ai_mode=setup</code>)から、やり直せます。</li></ul></li></ol></div>
   <div style="margin-top:12px;"><button id="aipRecheck" type="button" style="padding:6px 16px;cursor:pointer;">もう一度確認する</button> <span id="aipRecheckMsg" style="color:#9aa4b2;margin-left:8px;"></span></div></div>`;
   document.getElementById('aipRecheck').addEventListener('click', async ()=>{ const t = document.getElementById('aipRecheckMsg'); if(t) t.textContent = '確認中…'; try{ await decide(); }catch(e){ if(t) t.textContent = '確認できませんでした: '+nameOf(e); } });
 }
@@ -38514,7 +38569,7 @@ async function decide(){
   }finally{ deciding = false; }
 }
 
-if(aip.locked){ installLock(); }
+if(aip.locked){ installLock(); } else { watchOtherTabs(); }
 decide().catch(e=>{ if(!aip.locked){ lockInfo.state = 'UNDETERMINED'; try{ showRecovery({ s:lockInfo.ls }, { s:'error', e:nameOf(e) }); }catch(_){} } });
 
 window.aiPractice = Object.freeze({ handle:(t)=> handle(t), build:BUILD, schema:SCHEMA, limits:Object.freeze(Object.assign({}, LIM)), get locked(){ return aip.locked; }, get lock_state(){ return lockInfo.state; } });
