@@ -37950,10 +37950,17 @@ load().then(()=>{
    ============================================================ */
 (function(){
 'use strict';
-const SCHEMA = 'ai_practice_v1', BUILD = 'v0.6.5-P0.1 (2026-12-31-03)', LOCK_KEY = 'ai_mode_lock_v1', LOCK_DB = 'tenkan_ai_lock_v1', LOCK_STORE = 'lock', HUMAN_DB = 'tenkan_log_db', HUMAN_STORE = 'kv', SETUP_PHRASE = 'AI専用にする';
-const LIM = { REQ_BYTES:16384, DEPTH:8, RESP_BYTES:65536, M1_DEF:60, M1_MAX:300, M5_DEF:120, M5_MAX:576, JOURNAL_MAX:100, HISTORY_MAX:30, REF_MAX_BARS:96, ECON_MAX:100, ECON_BEFORE_DEF:360, ECON_AFTER_DEF:720, ECON_MIN_MAX:1440 };
-const OPS = ['status','start','observe'];
-const SECTIONS = ['account','m1','m5','indicators','ref_window','econ','holiday'];
+const SCHEMA = 'ai_practice_v1', BUILD = 'v0.6.5-P1 (2027-01-01-01)', LOCK_KEY = 'ai_mode_lock_v1', LOCK_DB = 'tenkan_ai_lock_v1', LOCK_STORE = 'lock', HUMAN_DB = 'tenkan_log_db', HUMAN_STORE = 'kv', SETUP_PHRASE = 'AI専用にする';
+const LIM = { REQ_BYTES:16384, DEPTH:8, RESP_BYTES:65536, M1_DEF:60, M1_MAX:300, M5_DEF:120, M5_MAX:576, JOURNAL_MAX:100, HISTORY_MAX:30, REF_MAX_BARS:96, ECON_MAX:100, ECON_BEFORE_DEF:360, ECON_AFTER_DEF:720, ECON_MIN_MAX:1440, REQ_NO_MAX:1000000000, RAT_ITEM:200, RAT_MID:300, RAT_LONG:400, OBS_TEXT:1000, REC_MAX:5, EVI_MAX:8, CEV_MAX:5, REF_NOTE:120, M1_IND_DEF:5, M1_IND_MAX:60, EXPORT_BYTES:48000, LOG_RETRY:3, RL_RANGE:0.05 };
+const OPS = ['status','start','observe','set_baseline','step','enter','close','finish','export_log'];
+const MUT_OPS = ['set_baseline','step','enter','close','finish']; // 状態を変える op(req_no / expected_cursor / expected_snapshot が必須)
+const SECTIONS = ['account','m1','m5','indicators','ref_window','econ','holiday','indicators_m1'];
+const DEFAULT_SECTIONS = ['account','m1','m5','indicators','ref_window','econ','holiday']; // indicators_m1 は、既定に含めない(トークン節約)
+const M1_IND_NAMES = ['ma5','ma12','ma20','m5_75','mt15','mt1h','mt4h','mt15_75','bb2_upper','bb2_lower','bb3_upper','bb3_lower']; // 人間用の1分足ペインと同じ名前
+const SNAP_RE = /^[0-9a-f]{16}$/;
+const LOG_DB = 'tenkan_ai_log_v1', LOG_STORE = 'events'; // 人間用 tenkan_log_db とは別のDB
+const LEARNING_ENV = Object.freeze({ cost_model:'NONE', spread_pips:0, commission:0, note:'取引コストなし(spread・手数料なし)は、今回の学習環境の条件です。pips は価格差のみで、実運用の損益とは異なります' });
+const ECON_CAVEAT = 'previous / forecast は、取り込み後に事後改定された可能性があり、判断当時の値とは保証できません。初回練習の決定的な根拠にしないでください';
 const IND_NAMES = ['ma5','ma12','ma20','m5_75','mt15','mt1h','mt4h','mt15_75','bbMid','bbStd'];
 const FORBIDDEN = new Set(['__proto__','constructor','prototype']);
 const KEY_RE = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$/, DATE_RE = /^\d{4}-\d{2}-\d{2}$/, HM_RE = /^([01]\d|2[0-3]):[0-5]\d$/, ID_RE = /^[A-Za-z0-9._:-]{1,64}$/;
@@ -37996,7 +38003,7 @@ const LS0 = lsGet();
 let SETUP_QUERY = false; try{ SETUP_QUERY = new URLSearchParams(window.location.search).get('ai_mode') === 'setup'; }catch(e){ SETUP_QUERY = false; }
 lockInfo.ls = LS0.s; if(LS0.s==='locked') lockInfo.state = 'LOCKED';
 
-const aip = { locked:LS0.s==='locked', session:null, journal:new Map(), seq:0, busy:false, history:[], lastText:'', lastMeta:'', setup:{ checked:null, msg:'' } };
+const aip = { locked:LS0.s==='locked', session:null, journal:new Map(), seq:0, busy:false, snapNo:0, history:[], lastText:'', lastMeta:'', setup:{ checked:null, msg:'' } };
 
 /* ---------- 小さな道具 ---------- */
 const pad2 = n=> String(n).padStart(2,'0');
@@ -38013,7 +38020,7 @@ const prim = v=> (typeof v==='string' || (typeof v==='number' && isFinite(v)) ||
 function bar(c){ return [c.date+' '+c.time, c.o, c.h, c.l, c.c]; }
 function ckey(c){ return c.date+' '+c.time; }
 
-class AipError extends Error { constructor(code, message, detail, stateChanged){ super(message); this.code = code; this.detail = detail || null; this.stateChanged = !!stateChanged; } }
+class AipError extends Error { constructor(code, message, detail, stateChanged){ super(message); this.code = code; this.detail = detail || null; this.stateChanged = stateChanged==='UNKNOWN' ? 'UNKNOWN' : !!stateChanged; } }
 const bad = (code, message, detail)=> new AipError(code, message, detail, false);
 
 /* ---------- セッションの見え方(読み取りだけ) ---------- */
@@ -38029,7 +38036,9 @@ function phaseOf(rs){
 function sessionView(){
   if(!aip.session) return { session_id:null, phase:'NO_SESSION', cursor:null, frontier:null };
   if(!sessionAlive()) return { session_id:aip.session.id, phase:'SESSION_LOST', cursor:null, frontier:null };
-  const rs = aip.session.rs; return { session_id:aip.session.id, phase:phaseOf(rs), cursor:cursorOf(rs), frontier:frontierOf(rs) };
+  const s = aip.session, rs = s.rs, ph = phaseOf(rs);
+  const phase = s.status==='FINISHED' ? 'FINISHED' : s.status==='DEGRADED' ? 'DEGRADED' : (ph==='START_STATE' && s.baseline) ? 'READY' : ph;
+  return { session_id:s.id, phase, cursor:cursorOf(rs), frontier:frontierOf(rs) };
 }
 function appReady(){ try{ return !state.loading && webPref.loaded === true && replayMarket.loaded === true; }catch(e){ return false; } }
 
@@ -38060,14 +38069,18 @@ function parseRequest(text){
   const rid = (typeof o.request_id==='string' && ID_RE.test(o.request_id)) ? o.request_id : null;
   const wrap = e=>{ if(e instanceof AipError) e.requestId = rid, e.opName = (typeof o.op==='string' ? o.op : null); throw e; };
   try{
-    onlyKeys(o, ['schema','request_id','session_id','expected_cursor','op','args'], '要求');
+    onlyKeys(o, ['schema','request_id','session_id','expected_cursor','expected_snapshot','req_no','op','args'], '要求');
     if(o.schema !== SCHEMA) throw bad('SCHEMA_MISMATCH', 'schema は "'+SCHEMA+'" にしてください', { got:prim(o.schema) });
     if(!rid) throw bad('INVALID_REQUEST_ID', 'request_id は英数字・._:- の1〜64文字です');
     if(typeof o.op!=='string' || !OPS.includes(o.op)) throw bad('UNKNOWN_OP', '知らない op です', { allowed:OPS, got:prim(o.op) });
     if(o.session_id!==undefined && (typeof o.session_id!=='string' || !ID_RE.test(o.session_id))) throw bad('INVALID_ARGUMENT', 'session_id の形が正しくありません');
     if(o.expected_cursor!==undefined && !validKey(o.expected_cursor)) throw bad('INVALID_TIME', 'expected_cursor は "YYYY-MM-DD HH:MM" の実在する日時です', { value:prim(o.expected_cursor) });
+    const isMut = MUT_OPS.includes(o.op);
+    if(o.expected_snapshot!==undefined){ if(typeof o.expected_snapshot!=='string' || !SNAP_RE.test(o.expected_snapshot)) throw bad('INVALID_ARGUMENT', 'expected_snapshot は、応答の snapshot(16桁の16進数)です'); if(!isMut && o.op!=='observe') throw bad('INVALID_ARGUMENT', 'expected_snapshot は、状態を変える op と observe(差分)だけで使います'); }
+    if(o.req_no!==undefined){ if(!isMut) throw bad('INVALID_ARGUMENT', 'req_no は、状態を変える op(set_baseline / step / enter / close / finish)だけで使います'); if(typeof o.req_no!=='number' || !Number.isInteger(o.req_no)) throw bad('INVALID_ARGUMENT', 'req_no は整数です'); if(o.req_no < 1 || o.req_no > LIM.REQ_NO_MAX) throw bad('OUT_OF_RANGE', 'req_no は 1〜'+LIM.REQ_NO_MAX+' の範囲です', { value:o.req_no }); }
+    if(isMut){ if(o.req_no===undefined) throw bad('REQ_NO_REQUIRED', 'req_no(セッション内の通し番号。start 後の最初は 1、実行のたびに +1)が必要です'); if(o.expected_cursor===undefined) throw bad('EXPECTED_CURSOR_REQUIRED', 'expected_cursor が必要です'); if(o.expected_snapshot===undefined) throw bad('EXPECTED_SNAPSHOT_REQUIRED', 'expected_snapshot(直前の応答の snapshot)が必要です'); }
     const args = o.args===undefined ? {} : o.args; if(!isObj(args)) throw bad('INVALID_ARGUMENT', 'args はオブジェクトで渡してください');
-    return { request_id:rid, session_id:o.session_id, expected_cursor:o.expected_cursor, op:o.op, args:validateArgs(o.op, args), canon:canon({ schema:o.schema, request_id:rid, session_id:o.session_id, expected_cursor:o.expected_cursor, op:o.op, args }) };
+    return { request_id:rid, session_id:o.session_id, expected_cursor:o.expected_cursor, expected_snapshot:o.expected_snapshot, req_no:o.req_no, op:o.op, args:validateArgs(o.op, args), canon:canon({ schema:o.schema, request_id:rid, session_id:o.session_id, expected_cursor:o.expected_cursor, expected_snapshot:o.expected_snapshot, req_no:o.req_no, op:o.op, args }) };
   }catch(e){ wrap(e); }
 }
 function validateArgs(op, a){
@@ -38079,11 +38092,40 @@ function validateArgs(op, a){
     if(a.abandon_previous!==undefined && typeof a.abandon_previous!=='boolean') throw bad('INVALID_ARGUMENT', 'abandon_previous は true / false です');
     return { market:a.market, date:a.date, abandon_previous:a.abandon_previous===true };
   }
-  onlyKeys(a, ['m1_bars','m5_bars','indicators','sections','ref_window','econ_window'], 'args'); // observe
-  const out = { m1_bars:intArg(a.m1_bars, 'm1_bars', 0, LIM.M1_MAX, LIM.M1_DEF), m5_bars:intArg(a.m5_bars, 'm5_bars', 0, LIM.M5_MAX, LIM.M5_DEF) };
+  if(op==='set_baseline'){
+    onlyKeys(a, ['facts','interpretation','expectation','red_lines','red_line_basis'], 'args');
+    const out = { facts:textArg(a.facts, 'facts', LIM.OBS_TEXT), interpretation:textArg(a.interpretation, 'interpretation', LIM.OBS_TEXT), expectation:textArg(a.expectation, 'expectation', LIM.OBS_TEXT) };
+    if(!Array.isArray(a.red_lines) || a.red_lines.length < 1 || a.red_lines.length > 2) throw bad('INVALID_ARGUMENT', 'red_lines は、1〜2 本の価格の配列です');
+    out.red_lines = a.red_lines.map((p, i)=>{ const v = finArg(p, 'red_lines['+i+']'); if(v <= 0) throw bad('INVALID_ARGUMENT', 'red_lines['+i+'] は正の価格です'); return v; });
+    if(out.red_lines.length===2 && out.red_lines[0]===out.red_lines[1]) throw bad('INVALID_ARGUMENT', 'red_lines は、異なる価格にしてください');
+    if(a.red_line_basis!==undefined){
+      if(!Array.isArray(a.red_line_basis) || a.red_line_basis.length > 2) throw bad('INVALID_ARGUMENT', 'red_line_basis は、2件までの配列です');
+      out.red_line_basis = a.red_line_basis.map((rb, i)=>{ const w = 'red_line_basis['+i+']'; if(!isObj(rb)) throw bad('INVALID_ARGUMENT', w+' はオブジェクトです'); onlyKeys(rb, ['price','rule','refs','note'], w);
+        const refs = refList(rb.refs, w+'.refs', LIM.EVI_MAX); if(!refs.length) throw bad('INVALID_ARGUMENT', w+'.refs に、根拠にした足(M5)の参照が必要です'); if(refs.some(r=> r.kind!=='M5' && r.kind!=='M1')) throw bad('INVALID_ARGUMENT', w+'.refs は、M5(または M1)の参照です');
+        return { price:finArg(rb.price, w+'.price'), rule:rb.rule===undefined ? 'R-NY-001' : textArg(rb.rule, w+'.rule', 40), refs, note:rb.note===undefined ? null : textArg(rb.note, w+'.note', LIM.RAT_ITEM) }; });
+    }
+    return out;
+  }
+  if(op==='step' || op==='finish'){ onlyKeys(a, ['decision'], 'args'); return { decision:parseDecision(op, a.decision) }; }
+  if(op==='enter'){ onlyKeys(a, ['direction','decision'], 'args'); if(a.direction!=='buy' && a.direction!=='sell') throw bad('INVALID_ARGUMENT', 'direction は "buy" か "sell" です'); return { direction:a.direction, decision:parseDecision(op, a.decision) }; }
+  if(op==='close'){
+    onlyKeys(a, ['position_id','all','decision'], 'args'); const hasId = a.position_id!==undefined, hasAll = a.all!==undefined;
+    if(hasId===hasAll) throw bad('INVALID_ARGUMENT', 'position_id か all:true の、どちらか1つを指定してください');
+    if(hasAll && a.all!==true) throw bad('INVALID_ARGUMENT', 'all は true だけを指定できます'); if(hasId && (typeof a.position_id!=='string' || !a.position_id || a.position_id.length > 80)) throw bad('INVALID_ARGUMENT', 'position_id の形が正しくありません');
+    return { position_id:a.position_id, all:hasAll, decision:parseDecision(op, a.decision) };
+  }
+  if(op==='export_log'){ onlyKeys(a, ['session','after_n'], 'args'); if(a.session!==undefined && (typeof a.session!=='string' || !ID_RE.test(a.session))) throw bad('INVALID_ARGUMENT', 'session の形が正しくありません'); return { session:a.session, after_n:intArg(a.after_n, 'after_n', 0, 1000000000, 0) }; }
+  // observe
+  if(a.mode!==undefined && a.mode!=='full' && a.mode!=='delta') throw bad('INVALID_ARGUMENT', 'mode は "full"(既定)か "delta" です');
+  if(a.mode==='delta'){ onlyKeys(a, ['mode'], 'args'); return { mode:'delta' }; }
+  onlyKeys(a, ['m1_bars','m5_bars','indicators','sections','ref_window','econ_window','mode','track','m1_indicators','m1_ind_bars'], 'args'); // observe
+  const out = { mode:'full', m1_bars:intArg(a.m1_bars, 'm1_bars', 0, LIM.M1_MAX, LIM.M1_DEF), m5_bars:intArg(a.m5_bars, 'm5_bars', 0, LIM.M5_MAX, LIM.M5_DEF) };
   const listArg = (v, name, allowed, dflt)=>{ if(v===undefined) return dflt.slice(); if(!Array.isArray(v) || v.length>allowed.length) throw bad('INVALID_ARGUMENT', name+' は配列です'); const s = new Set(); for(const x of v){ if(typeof x!=='string' || !allowed.includes(x)) throw bad('INVALID_ARGUMENT', name+' に、使えない値があります', { allowed, got:prim(x) }); s.add(x); } return [...s]; };
   out.indicators = listArg(a.indicators, 'indicators', IND_NAMES, IND_NAMES);
-  out.sections = listArg(a.sections, 'sections', SECTIONS, SECTIONS);
+  out.sections = listArg(a.sections, 'sections', SECTIONS, DEFAULT_SECTIONS);
+  out.m1_indicators = listArg(a.m1_indicators, 'm1_indicators', M1_IND_NAMES, M1_IND_NAMES);
+  out.m1_ind_bars = intArg(a.m1_ind_bars, 'm1_ind_bars', 0, LIM.M1_IND_MAX, LIM.M1_IND_DEF);
+  if(a.track!==undefined && typeof a.track!=='boolean') throw bad('INVALID_ARGUMENT', 'track は true / false です'); out.track = a.track!==false;
   if(a.ref_window!==undefined){ if(!isObj(a.ref_window)) throw bad('INVALID_ARGUMENT', 'ref_window はオブジェクトです'); onlyKeys(a.ref_window, ['from','to'], 'ref_window'); out.ref_window = { from:hmArg(a.ref_window.from===undefined ? '14:30' : a.ref_window.from, 'ref_window.from'), to:hmArg(a.ref_window.to===undefined ? '15:15' : a.ref_window.to, 'ref_window.to') }; if(out.ref_window.from > out.ref_window.to) throw bad('INVALID_TIME', 'ref_window は from ≦ to にしてください'); if((+out.ref_window.to.slice(0,2)*60 + +out.ref_window.to.slice(3)) - (+out.ref_window.from.slice(0,2)*60 + +out.ref_window.from.slice(3)) > (LIM.REF_MAX_BARS-1)*5) throw bad('OUT_OF_RANGE', 'ref_window が長すぎます(最大 '+LIM.REF_MAX_BARS+' 本分)'); }
   else out.ref_window = { from:'14:30', to:'15:15' };
   if(a.econ_window!==undefined){ if(!isObj(a.econ_window)) throw bad('INVALID_ARGUMENT', 'econ_window はオブジェクトです'); onlyKeys(a.econ_window, ['before_minutes','after_minutes'], 'econ_window'); out.econ_window = { before_minutes:intArg(a.econ_window.before_minutes, 'econ_window.before_minutes', 0, LIM.ECON_MIN_MAX, LIM.ECON_BEFORE_DEF), after_minutes:intArg(a.econ_window.after_minutes, 'econ_window.after_minutes', 0, LIM.ECON_MIN_MAX, LIM.ECON_AFTER_DEF) }; }
@@ -38094,10 +38136,11 @@ function validateArgs(op, a){
 /* ---------- 応答の組み立て ---------- */
 function respond(req, ok, fields, stateChanged){
   const sv = sessionView(), o = Object.assign({ schema:SCHEMA, request_id:req && req.request_id || null, ok, op:req && req.op || null, seq:++aip.seq, session_id:sv.session_id, phase:sv.phase, cursor:sv.cursor, frontier:sv.frontier, state_changed:stateChanged===undefined ? false : stateChanged }, fields || {});
+  if(req && MUT_OPS.includes(req.op) && aip.session){ if(req.req_no!==undefined) o.req_no = req.req_no; o.hw = aip.session.hw; }
   return o;
 }
 function errorOf(e, req){
-  if(e instanceof AipError){ return respond(req || { request_id:e.requestId || null, op:e.opName || null }, false, { error:Object.assign({ code:e.code, message:e.message }, e.detail ? { detail:e.detail } : {}) }, e.stateChanged ? true : false); }
+  if(e instanceof AipError){ return respond(req || { request_id:e.requestId || null, op:e.opName || null }, false, { error:Object.assign({ code:e.code, message:e.message }, e.detail ? { detail:e.detail } : {}) }, e.stateChanged ? e.stateChanged : false); }
   return respond(req || null, false, { error:{ code:'INTERNAL_ERROR', message:String(e && e.message || e).slice(0, 200) } }, 'UNKNOWN');
 }
 
@@ -38129,7 +38172,7 @@ function econBlock(rs, cursor, ew, marketDate){
     evs.sort((a, b)=> a._k < b._k ? -1 : a._k > b._k ? 1 : 0);
     let list = evs.map(x=> x.o); if(list.length > LIM.ECON_MAX){ truncated.push({ field:'econ.'+name, requested:list.length, returned:LIM.ECON_MAX, reason:'件数の上限' }); list = list.slice(0, LIM.ECON_MAX); }
     const covers = (min!==null && max!==null) ? (min <= d0 && max >= d1) : false;
-    out.push({ source:name, status:list.length ? 'EVENTS' : 'UNKNOWN', events:list, loaded_range_covers_window:covers, note:list.length ? '予定時刻を過ぎたこと(scheduled_time_passed)は、実際に発表されたことを意味しません。actual・改定値・pipsChange・previous_display・time_mode は出しません' : '窓の中に予定がありません。取り込み範囲の完全性を示す情報が無いため、「予定なし」とは断定できません' });
+    out.push({ source:name, status:list.length ? 'EVENTS' : 'UNKNOWN', events:list, loaded_range_covers_window:covers, previous_forecast_caveat:ECON_CAVEAT, note:list.length ? '予定時刻を過ぎたこと(scheduled_time_passed)は、実際に発表されたことを意味しません。actual・改定値・pipsChange・previous_display・time_mode は出しません' : '窓の中に予定がありません。取り込み範囲の完全性を示す情報が無いため、「予定なし」とは断定できません' });
   }
   return { block:{ window:{ before_minutes:ew.before_minutes, after_minutes:ew.after_minutes }, sources:out, time_unit:'JST相当(CSVの日時のまま)' }, truncated };
 }
@@ -38179,7 +38222,7 @@ function buildObservation(rs, args, shrink){
     const ind = computeIndicatorsFor(real.map(c=> ({ date:c.date, time:c.time, o:c.o, h:c.h, l:c.l, c:c.c }))); // 値のコピーで計算する(computeIndicatorsFor は渡された足に内部キャッシュを書き込む)
     const n = Math.min(real.length, (m5n>0 ? m5n : 0) + (b.forming ? 1 : 0)), start = real.length - n, vals = {};
     for(const name of args.indicators){ const s = ind[name]; vals[name] = Array.isArray(s) ? s.slice(start).map(r7) : []; }
-    res.indicators = { timeframe:'M5', computed_from:'cursorまでの公開済みM1から作ったM5(確定+形成中)', aligned_to:'m5.closed の最後 '+Math.max(0, n - (b.forming ? 1 : 0))+' 本 + forming', n, precision:'小数7桁', values:vals };
+    res.indicators = { timeframe:'M5', computed_from:'cursorまでの公開済みM1から作ったM5(確定+形成中)', aligned_to:'m5.closed の最後 '+Math.max(0, n - (b.forming ? 1 : 0))+' 本 + forming', n, precision:'小数7桁', keys:real.slice(start).map(ckey), values:vals };
   }
   if(S.has('ref_window')){
     const rw = args.ref_window, d = rs.openDate, from = d+' '+rw.from, to = d+' '+rw.to, have = new Map(); let any = false;
@@ -38189,10 +38232,11 @@ function buildObservation(rs, args, shrink){
     res.ref_window = { date:d, from:rw.from, to:rw.to, bars, missing, clipped_by_cursor:clipped, includes_forming:!!(b.forming && have.get(ckey(b.forming))), note:'日本時間14:55付近の観察の補助範囲(既定 14:30〜15:15)。固定ルールではありません。自動検出・自動線決定は行いません' };
     if(!any && !missing.length && !clipped) res.ref_window.note += '(範囲に足がありません)';
   }
+  if(S.has('indicators_m1')) res.indicators_m1 = m1IndBlock(rs, idx, args);
   let ec = null;
   if(S.has('econ')){ ec = econBlock(rs, cursor, args.econ_window, marketDate); res.econ = ec.block; truncated.push(...ec.truncated); }
   if(S.has('holiday')) res.holiday = holidayBlock(rs, cursor, marketDate);
-  if(S.has('account')) res.account = { positions:rs.positions.map(p=> ({ id:prim(p.id), direction:prim(p.direction), entry_time:prim(p.entryDate)+' '+prim(p.entryTime), entry_price:fin(p.entryPrice) })), closed_count:rs.closedTrades.length, red_lines:(rs.redLines||[]).map(fin), red_lines_frozen:replayRedLinesLocked(), observation_locked:!!rs.obsLock };
+  if(S.has('account')) res.account = { positions:rs.positions.map(p=> ({ id:prim(p.id), direction:prim(p.direction), entry_time:prim(p.entryDate)+' '+prim(p.entryTime), entry_price:fin(p.entryPrice) })), closed_count:rs.closedTrades.length, red_lines:(rs.redLines||[]).map(fin), red_lines_frozen:replayRedLinesLocked(), observation_locked:!!rs.obsLock, cost_model:LEARNING_ENV.cost_model, closed:rs.closedTrades.slice(0, 10).map(closedView), run:runView(rs) };
   if(truncated.length) res.truncated = truncated;
   return res;
 }
@@ -38200,8 +38244,9 @@ function buildObservation(rs, args, shrink){
 /* ---------- ops ---------- */
 function bytesOf(s){ return utf8Len(s); }
 function opStatus(req){
-  return respond(req, true, { result:{ build:BUILD, ai_mode:true, lock:{ state:lockInfo.state, ls:lockInfo.ls, idb:lockInfo.idb, partial:lockInfo.partial, repaired:lockInfo.repaired.slice() }, origin:originInfo(), app_ready:appReady(), ops:OPS, schema:SCHEMA, limits:{ request_bytes:LIM.REQ_BYTES, response_bytes:LIM.RESP_BYTES, json_depth:LIM.DEPTH, m1_bars_max:LIM.M1_MAX, m5_bars_max:LIM.M5_MAX }, obs_show:(typeof webPref!=='undefined' && webPref.obsShow===false) ? false : true,
-    session:aip.session ? { session_id:aip.session.id, alive:sessionAlive(), market:aip.session.market, market_date:aip.session.market_date } : null } });
+  const s = aip.session;
+  return respond(req, true, { result:{ build:BUILD, ai_mode:true, lock:{ state:lockInfo.state, ls:lockInfo.ls, idb:lockInfo.idb, partial:lockInfo.partial, repaired:lockInfo.repaired.slice() }, origin:originInfo(), app_ready:appReady(), ops:OPS, schema:SCHEMA, limits:{ request_bytes:LIM.REQ_BYTES, response_bytes:LIM.RESP_BYTES, json_depth:LIM.DEPTH, m1_bars_max:LIM.M1_MAX, m5_bars_max:LIM.M5_MAX, m1_ind_bars_max:LIM.M1_IND_MAX }, obs_show:(typeof webPref!=='undefined' && webPref.obsShow===false) ? false : true, learning_env:LEARNING_ENV, log:{ db:LOG_DB },
+    session:s ? { session_id:s.id, alive:sessionAlive(), market:s.market, market_date:s.market_date, status:s.status, hw:s.hw, next_req_no:s.hw + 1, snapshot:s.served ? s.served.id : null, baseline_set:!!s.baseline, stepped:s.stepped, degraded:s.degraded || null } : null } });
 }
 async function dataReadiness(){
   await ensureCandleIndexLoaded(); await ensureCandleIndex1mLoaded();
@@ -38212,12 +38257,14 @@ async function opStart(req){
   const a = req.args;
   if(!appReady()) throw bad('APP_LOADING', 'アプリの読み込み中です。少し待ってからやり直してください');
   if(typeof webPref!=='undefined' && webPref.obsShow === false) throw bad('OBS_SHOW_OFF', '「所感表示」がOFFです。AI練習は、所感(事実・見立て・想定)の入力が必要なため、ONにしてから(AIモードに入る前に)やり直してください');
-  const cur = (typeof replayState!=='undefined') ? replayState : null;
+  const cur = (typeof replayState!=='undefined') ? replayState : null, s0 = aip.session;
   if(cur){
-    if(!(aip.session && aip.session.rs === cur)) throw bad('FOREIGN_SESSION', 'AI練習以外のセッションが動いています');
-    if(!a.abandon_previous) throw bad('SESSION_ACTIVE', 'セッションが既にあります。やり直す時は abandon_previous:true を指定してください', { session_id:aip.session.id });
-    if(!replayAtStartState() || cur.positions.length || cur.closedTrades.length || cur.obsLock) throw bad('SESSION_IN_PROGRESS', '進行中のセッションは、P0 では破棄できません(finish は P1 以降)', { session_id:aip.session.id });
+    if(!(s0 && s0.rs === cur)) throw bad('FOREIGN_SESSION', 'AI練習以外のセッションが動いています');
+    if(!a.abandon_previous) throw bad('SESSION_ACTIVE', 'セッションが既にあります。やり直す時は abandon_previous:true を指定してください', { session_id:s0.id, status:s0.status });
+    const startOnly = replayAtStartState() && !cur.positions.length && !cur.closedTrades.length && !cur.obsLock;
+    if(!(s0.status==='FINISHED' || s0.status==='DEGRADED' || startOnly)) throw bad('SESSION_IN_PROGRESS', '進行中のセッションは、破棄できません。finish してから(または DEGRADED の時だけ)、abandon_previous:true で新しく始められます', { session_id:s0.id, status:s0.status });
   }
+  if(!(await logOpen())) throw bad('LOG_UNAVAILABLE', 'AIログのDB(tenkan_ai_log_v1)を開けません。判断の記録を残せないため、練習を始めません');
   const dr = await dataReadiness();
   if(!dr.m5) throw bad('M5_NOT_LOADED', '5分足データが読み込まれていません');
   if(!dr.m1) throw bad('M1_NOT_LOADED', '1分足データが読み込まれていません(AI練習は1分足が必要です)');
@@ -38234,7 +38281,13 @@ async function opStart(req){
   const arr = await loadMonth1m(rd.slice(0,7)), openKey = rd+' '+openTime, preKey = msKey(keyMs(openKey) - 60000); let hasOpen = false, hasPre = false;
   for(const c of arr){ const k = ckey(c); if(k===openKey) hasOpen = true; else if(k===preKey) hasPre = true; if(hasOpen && hasPre) break; }
   if(!hasPre || !hasOpen) throw bad('M1_GAP_AT_OPEN', '開始時刻の前後の1分足が欠けています', { need:[preKey, openKey], has_pre:hasPre, has_open:hasOpen });
-  // ここまでが「拒否」の検査(保存・セッションの変更なし)。以降は、既存の経路で開始する
+  // ここまでが「拒否」の検査(保存・セッションの変更なし)。以降は、記録を書いてから、既存の経路で開始する
+  const lr = await logReadAll(); if(!lr.ok) throw bad('LOG_UNAVAILABLE', 'AIログを読めません。重複した start を防げないため、練習を始めません', { reason:lr.e });
+  if(lr.events.some(e=> e.kind==='start_attempt' && e.rid===req.request_id)) throw bad('REQUEST_STALE', 'この request_id の start は、既に実行されています(記録が残っています)。同じ要求は実行しません。status / observe で現在の状態を確認し、新しい練習は新しい request_id で始めてください', { request_id:req.request_id });
+  const sessOld = sessionsOfLog(lr.events);
+  for(const x of sessOld.values()){ if(x.status==='ACTIVE'){ const w0 = await logWrite({ kind:'session_abandoned', sid:x.sid, reason:(s0 && s0.id===x.sid) ? (s0.status==='DEGRADED' ? 'DEGRADED' : s0.status==='FINISHED' ? 'FINISHED' : 'ABANDONED_BY_START') : 'INTERRUPTED', by_request:req.request_id }, 2); if(!w0.ok) throw bad('LOG_WRITE_FAILED', '前の練習の中止を記録できませんでした(状態は変わっていません)', { reason:w0.e }); } }
+  const wa = await logWrite({ kind:'start_attempt', rid:req.request_id, market:a.market, date:rd, build:BUILD }, 2);
+  if(!wa.ok) throw bad('LOG_WRITE_FAILED', '開始の記録を書けませんでした(状態は変わっていません)', { reason:wa.e });
   if(!setReplayMarket(a.market)) throw bad('MARKET_SWITCH_BLOCKED', '市場を切り替えられません', { reason:(typeof replayMarketSwitchBlocker==='function') ? prim(replayMarketSwitchBlocker()) : null });
   let rs = null, vfail = null;
   try{
@@ -38244,20 +38297,21 @@ async function opStart(req){
     else if(!rs.use1m) vfail = '1分足モードで開始できませんでした';
     else if(!replayAtStartState()) vfail = '開始状態ではありません';
     else if(cursorOf(rs) !== preKey) vfail = 'cursor が、市場開始の1分前ではありません: '+cursorOf(rs);
+    else if(replayCostConfig(rs).cost_model !== REPLAY_COST_NONE) vfail = '取引コストの設定が NONE(コストなし)ではありません: '+replayCostConfig(rs).cost_model;
   }catch(e){ vfail = '開始中に例外: '+String(e && e.message || e).slice(0, 120); }
   if(vfail){ try{ replayState = null; }catch(e){} aip.session = null; try{ render(); }catch(e){} throw new AipError('START_VERIFY_FAILED', '開始の検証に失敗しました(セッションは破棄しました): '+vfail, null, true); }
   const id = 'ai-'+Date.now().toString(36)+Math.random().toString(36).slice(2, 7);
-  aip.session = { id, rs, market:a.market, market_date:rd, requested_date:a.date, observed:0, started_at:new Date().toISOString() };
-  return respond(req, true, { result:{ session_id:id, market:a.market, market_date:rd, requested_date:a.date, open_date:rs.openDate, open_time:rs.openTime, mode:'M1', start_cursor:cursorOf(rs), phase:phaseOf(rs), next:'observe で現在の状態を確認します。時間進行・売買は P1 以降です', notes:['開始状態: 市場開始の足は、最初の → まで未公開です','M5は、次のバケットの最初のM1が公開された時に確定します'] } }, true);
+  aip.session = { id, rs, market:a.market, market_date:rd, requested_date:a.date, observed:0, started_at:new Date().toISOString(), status:'ACTIVE', degraded:null, hw:0, last:null, dn:0, stepped:0, baseline:null, prevDec:null, served:null, finishedRun:null };
+  const ws = await logWrite({ kind:'session_start', sid:id, rid:req.request_id, market:a.market, market_date:rd, requested_date:a.date, start_cursor:cursorOf(rs), build:BUILD, learning_env:LEARNING_ENV }, LIM.LOG_RETRY);
+  if(!ws.ok){ markDegraded(aip.session, 'LOG_RESULT_FAILED', ws.e || ''); throw new AipError('LOG_RESULT_FAILED', '練習は開始しましたが、開始の記録を書けませんでした。セッションは DEGRADED です。start(abandon_previous:true)でやり直してください', { session_id:id, reason:ws.e }, true); }
+  return respond(req, true, { result:{ session_id:id, market:a.market, market_date:rd, requested_date:a.date, open_date:rs.openDate, open_time:rs.openTime, mode:'M1', start_cursor:cursorOf(rs), phase:phaseOf(rs), learning_env:LEARNING_ENV,
+    next:'observe(完全)で基準のスナップショットを取り、set_baseline(所感と赤線)→ step / enter / close → finish の順に進めます', 
+    protocol:{ req_no:'start 後の最初の状態変更は req_no:1。実行のたびに +1(失敗して状態が変わらなかった時は、同じ番号で送り直せます)', expected:'状態を変える op には、expected_cursor と expected_snapshot(直前の応答の snapshot)を毎回付けます', delta:'状態を変える op の応答の delta を、手元の基準に適用して最新にします。ずれたら SNAPSHOT_MISMATCH になるので、observe(完全)で取り直します', resend:'応答が届かなかった時は、同じ request_id・同じ内容で再送します(実行済みなら、保存済みの応答を返します)' },
+    notes:['開始状態: 市場開始の足は、最初の → まで未公開です','M5は、次のバケットの最初のM1が公開された時に確定します'] } }, true);
 }
 function opObserve(req){
   if(!appReady()) throw bad('APP_LOADING', 'アプリの読み込み中です');
-  const s = aip.session;
-  if(!s) throw bad('SESSION_REQUIRED', 'セッションがありません。先に start してください');
-  if(req.session_id===undefined) throw bad('SESSION_REQUIRED', 'session_id を指定してください', { session_id:s.id });
-  if(req.session_id !== s.id) throw bad('SESSION_UNKNOWN', 'session_id が、現在のセッションと違います', { session_id:s.id });
-  if(!sessionAlive()) throw bad('SESSION_LOST', 'セッションが、AI練習の外で置き換えられたか、失われました。start からやり直してください');
-  const rs = s.rs;
+  const s = needSession(req), rs = s.rs, a = req.args;
   if(replayReviewLocked(rs) || rs.answerRevealed === true) throw bad('PHASE_REVIEW', 'Review(答え合わせ)以降は、初見の観察を返しません');
   if(!rs.use1m || !rs.oneMin || !rs.oneMin[rs.cursor1mIdx]) throw bad('M1_NOT_LOADED', '1分足モードではありません');
   const cursor = cursorOf(rs);
@@ -38265,9 +38319,20 @@ function opObserve(req){
     if(req.expected_cursor === undefined) throw bad('EXPECTED_CURSOR_REQUIRED', '2回目以降の observe には expected_cursor が必要です', { cursor });
     if(req.expected_cursor !== cursor) throw bad('CURSOR_MISMATCH', 'expected_cursor が、実際の cursor と違います', { expected:req.expected_cursor, actual:cursor });
   }
-  let shrink = { m1:req.args.m1_bars, m5:req.args.m5_bars }, text = null, obs = null; const seq0 = aip.seq;
+  if(a.mode==='delta'){
+    if(!s.served) throw bad('SNAPSHOT_REQUIRED', '基準のスナップショットがありません。observe(完全)で取ってください');
+    if(req.expected_snapshot===undefined) throw bad('EXPECTED_SNAPSHOT_REQUIRED', '差分の observe には expected_snapshot が必要です');
+    if(req.expected_snapshot !== s.served.id) throw bad('SNAPSHOT_MISMATCH', 'expected_snapshot が、サーバーが最後に渡したスナップショットと違います', { expected:req.expected_snapshot, actual:s.served.id, hint:'observe(完全)で基準を取り直してください' });
+    const prevS = s.served, nx = snapOf(rs, prevS.args), delta = makeDelta(prevS.obs, nx.obs), no = aip.snapNo + 1;
+    const body = { delta, snapshot:nx.id, base_snapshot:prevS.id, snap_no:no }, seq0 = aip.seq, text = JSON.stringify(respond(req, true, body)); aip.seq = seq0;
+    if(bytesOf(text) > LIM.RESP_BYTES) throw bad('RESPONSE_TOO_LARGE', '差分が上限を超えます。observe(完全)で取り直してください', { limit:LIM.RESP_BYTES });
+    aip.snapNo = no; nx.no = no; s.served = nx; s.observed++;
+    return respond(req, true, body);
+  }
+  if(req.expected_snapshot!==undefined) throw bad('INVALID_ARGUMENT', 'expected_snapshot は、差分の observe(args.mode:"delta")だけで使います');
+  let shrink = { m1:a.m1_bars, m5:a.m5_bars }, text = null, obs = null; const seq0 = aip.seq;
   for(let i=0; i<12; i++){
-    obs = buildObservation(rs, req.args, shrink);
+    obs = buildObservation(rs, a, shrink);
     aip.seq = seq0; text = JSON.stringify(respond(req, true, { result:obs })); aip.seq = seq0; // 大きさの確認だけ(seq は、最後の1回だけ進める)
     if(bytesOf(text) <= LIM.RESP_BYTES) break;
     if(shrink.m1===0 && shrink.m5===0) break;
@@ -38275,25 +38340,38 @@ function opObserve(req){
   }
   if(bytesOf(text) > LIM.RESP_BYTES) throw bad('RESPONSE_TOO_LARGE', '応答が上限を超えます。sections・indicators・econ_window を減らしてください', { limit:LIM.RESP_BYTES });
   s.observed++;
-  return respond(req, true, { result:obs });
+  let snap = { snapshot:null, base_snapshot:s.served ? s.served.id : null };
+  if(a.track !== false){ const eff = Object.assign({}, a, { m1_bars:Math.min(a.m1_bars, shrink.m1), m5_bars:Math.min(a.m5_bars, shrink.m5) }); delete eff.track; delete eff.mode; const id = sha256hex(canon({ a:eff, o:obs })).slice(0, 16), no = ++aip.snapNo;
+    s.served = { id, args:eff, obs, cursor, no }; snap = { snapshot:id, base_snapshot:null, snap_no:no }; }
+  return respond(req, true, Object.assign({ result:obs }, snap));
 }
 
 /* ---------- 入口 ---------- */
 async function handle(text){
   const t0 = performance.now(); let resp = null, req = null, replayed = false;
+  const replayOf = t=>{ const o = JSON.parse(t); o.replayed = true; o.original_seq = o.seq; o.seq = ++aip.seq; return o; };
   try{
     req = parseRequest(text);
     if(!aip.locked) throw bad('AI_MODE_OFF', lockInfo.state==='UNDETERMINED' ? 'AIモードかどうかを確定できません(ロックの印を読み出せません)。通常画面は開きません' : lockInfo.state==='PENDING' ? 'AIモードの判定中です。少し待って、もう一度送ってください' : 'このブラウザは、AIモードではありません(人間用のアプリは変更しません)', { lock_state:lockInfo.state, ls:lockInfo.ls, idb:lockInfo.idb, origin:originInfo().origin });
     const j = aip.journal.get(req.request_id);
     if(j){
       if(j.canon !== req.canon) throw bad('REQUEST_ID_CONFLICT', '同じ request_id で、内容が違う要求です', { request_id:req.request_id });
-      const o = JSON.parse(j.text); o.replayed = true; o.original_seq = o.seq; o.seq = ++aip.seq; resp = o; replayed = true;
+      resp = replayOf(j.text); replayed = true;
     } else {
       if(aip.busy) throw bad('BUSY', '前のコマンドを処理中です。終わってから送ってください');
       aip.busy = true;
       try{
-        resp = req.op==='status' ? opStatus(req) : req.op==='start' ? await opStart(req) : opObserve(req);
-        if(resp.ok){ aip.journal.set(req.request_id, { canon:req.canon, text:JSON.stringify(resp) }); if(aip.journal.size > LIM.JOURNAL_MAX) aip.journal.delete(aip.journal.keys().next().value); }
+        const isMut = MUT_OPS.includes(req.op);
+        if(isMut){ const g = gateMut(req); if(g){ resp = replayOf(g.replay); replayed = true; } }
+        if(!resp){
+          try{
+            resp = req.op==='status' ? opStatus(req) : req.op==='start' ? await opStart(req) : req.op==='observe' ? opObserve(req) : req.op==='export_log' ? await opExport(req) : await opMut(req);
+          }catch(e){ if(e instanceof AipError && e.stateChanged){ resp = errorOf(e, req); } else throw e; } // 状態が変わった(または不明な)失敗も、再送に備えて保存する
+          if(resp.ok || resp.state_changed){
+            aip.journal.set(req.request_id, { canon:req.canon, text:JSON.stringify(resp) }); if(aip.journal.size > LIM.JOURNAL_MAX) aip.journal.delete(aip.journal.keys().next().value);
+            if(isMut && aip.session && aip.session.id===req.session_id) aip.session.last = { request_id:req.request_id, canon:req.canon, text:JSON.stringify(resp) };
+          }
+        }
       } finally { aip.busy = false; }
     }
   }catch(e){ resp = errorOf(e, req || (e instanceof AipError ? { request_id:e.requestId || null, op:e.opName || null } : null)); }
@@ -38305,6 +38383,425 @@ async function handle(text){
   return out;
 }
 
+
+/* ============================================================
+   [v0.6.5 P1] 初見セッションの進行・模擬売買・Run確定・判断記録・差分応答
+   ------------------------------------------------------------
+   追加する op: set_baseline / step / enter / close / finish / export_log(status / start / observe は P0 のまま+拡張)。
+   既存エンジンの入口(replayKeyStep / replayEnter / replayClose / replayCloseAll / setReplayRedLine / replayObsForm / replayPracticeSave)を、最終形のゲートを通る名前のまま呼ぶだけ。
+   AI専用の売買・損益・ゲートは、作らない。基底関数・replayState の直接の書き換え(cursor・positions・closedTrades・redLines・Run)は、しない。
+   二重実行防止: req_no(セッション内の通し番号)+ 最高到達番号 hw + スナップショット識別子(expected_snapshot)。journal(100件)から追い出された古い要求は、実行しない(REQUEST_STALE)。
+   記録: 人間用と別の IndexedDB(tenkan_ai_log_v1)へ追記のみ。判断(decision)を先に書き、実行し、結果(result)を書く。書けなければ実行しない / DEGRADED。
+   ============================================================ */
+
+/* ---------- SHA-256(同期。スナップショットの識別子・判断時点の情報のハッシュ用。事故・改変の検出用で、署名ではない) ---------- */
+function shaInit(){ const K = [], H0 = []; let n = 2; const isP = x=>{ for(let d=2; d*d<=x; d++) if(x%d===0) return false; return true; };
+  while(K.length < 64){ if(isP(n)){ if(H0.length < 8) H0.push(Math.floor((Math.pow(n, 0.5) % 1) * 4294967296) >>> 0); K.push(Math.floor((Math.pow(n, 1/3) % 1) * 4294967296) >>> 0); } n++; }
+  return { K, H0 }; }
+const SHA_INIT = shaInit(), SHA_K = SHA_INIT.K, SHA_H0 = SHA_INIT.H0;
+function sha256hex(str){
+  const rr = (v, a)=> (v >>> a) | (v << (32 - a)), msg = new TextEncoder().encode(str), len = msg.length, nb = (len + 9 + 63) >> 6, buf = new Uint8Array(nb * 64);
+  buf.set(msg); buf[len] = 0x80; const dv = new DataView(buf.buffer); dv.setUint32(nb*64 - 8, Math.floor(len / 536870912)); dv.setUint32(nb*64 - 4, (len * 8) >>> 0);
+  const H = SHA_H0.slice(), W = new Uint32Array(64);
+  for(let blk=0; blk<nb; blk++){
+    for(let i=0; i<16; i++) W[i] = dv.getUint32(blk*64 + i*4);
+    for(let i=16; i<64; i++){ const x = W[i-15], y = W[i-2], s0 = rr(x,7) ^ rr(x,18) ^ (x >>> 3), s1 = rr(y,17) ^ rr(y,19) ^ (y >>> 10); W[i] = (W[i-16] + s0 + W[i-7] + s1) >>> 0; }
+    let a = H[0], b = H[1], c = H[2], d = H[3], e = H[4], f = H[5], g = H[6], h = H[7];
+    for(let i=0; i<64; i++){
+      const S1 = rr(e,6) ^ rr(e,11) ^ rr(e,25), ch = (e & f) ^ (~e & g), t1 = (h + S1 + ch + SHA_K[i] + W[i]) >>> 0, S0 = rr(a,2) ^ rr(a,13) ^ rr(a,22), mj = (a & b) ^ (a & c) ^ (b & c), t2 = (S0 + mj) >>> 0;
+      h = g; g = f; f = e; e = (d + t1) >>> 0; d = c; c = b; b = a; a = (t1 + t2) >>> 0;
+    }
+    H[0] = (H[0]+a)>>>0; H[1] = (H[1]+b)>>>0; H[2] = (H[2]+c)>>>0; H[3] = (H[3]+d)>>>0; H[4] = (H[4]+e)>>>0; H[5] = (H[5]+f)>>>0; H[6] = (H[6]+g)>>>0; H[7] = (H[7]+h)>>>0;
+  }
+  return H.map(x=> x.toString(16).padStart(8, '0')).join('');
+}
+const sleepMs = ms=> new Promise(r=> setTimeout(r, ms));
+
+/* ---------- AIログ(IndexedDB tenkan_ai_log_v1。人間用 tenkan_log_db とは別。追記のみ) ---------- */
+const logS = { db:null };
+async function logOpen(){
+  if(logS.db) return true;
+  const db = await withTimeout(new Promise((resolve, reject)=>{
+    const open = ver=>{ let req; try{ req = ver ? window.indexedDB.open(LOG_DB, ver) : window.indexedDB.open(LOG_DB); }catch(e){ return reject(e); }
+      req.onupgradeneeded = ()=>{ if(!req.result.objectStoreNames.contains(LOG_STORE)) req.result.createObjectStore(LOG_STORE, { keyPath:'n', autoIncrement:true }); };
+      req.onerror = ()=> reject(req.error || new Error('open'));
+      req.onblocked = ()=> reject(new Error('blocked'));
+      req.onsuccess = ()=>{ const d = req.result; if(d.objectStoreNames.contains(LOG_STORE)) return resolve(d); const v = d.version + 1; d.close(); open(v); }; };
+    open(0); }), 4000, null);
+  if(!db || typeof db.transaction!=='function') return false;
+  db.onversionchange = ()=>{ try{ db.close(); }catch(e){} if(logS.db === db) logS.db = null; };
+  logS.db = db; return true;
+}
+function logAddOnce(rec){ return new Promise(resolve=>{
+  try{ const db = logS.db; if(!db) return resolve({ ok:false, e:'NO_DB' });
+    const tx = db.transaction(LOG_STORE, 'readwrite'); let n = null; const rq = tx.objectStore(LOG_STORE).add(rec);
+    rq.onsuccess = ()=>{ n = rq.result; }; tx.oncomplete = ()=> resolve({ ok:true, n }); tx.onerror = ()=> resolve({ ok:false, e:nameOf(tx.error) }); tx.onabort = ()=> resolve({ ok:false, e:nameOf(tx.error) || 'abort' });
+  }catch(e){ resolve({ ok:false, e:nameOf(e) }); } }); }
+async function logWrite(rec, tries){ // 明示的な失敗だけを再試行する(時間切れは、書けたか不明なので、再試行しない = 二重の記録を避ける)
+  let last = { ok:false, e:'NO_TRY' };
+  for(let i=0; i<tries; i++){
+    if(!logS.db && !(await logOpen())) return { ok:false, e:'NO_DB' };
+    last = await withTimeout(logAddOnce(Object.assign({ t:new Date().toISOString() }, rec)), 4000, { ok:false, e:'timeout' });
+    if(last.ok || last.e==='timeout') return last; await sleepMs(30 * (i + 1));
+  }
+  return last;
+}
+function logReadAll(){ return withTimeout(new Promise(res=>{
+  try{ if(!logS.db) return res({ ok:false, e:'NO_DB' }); const out = [], tx = logS.db.transaction(LOG_STORE, 'readonly'), rq = tx.objectStore(LOG_STORE).openCursor();
+    rq.onsuccess = ()=>{ const c = rq.result; if(c){ out.push(c.value); c.continue(); } else res({ ok:true, events:out }); }; rq.onerror = ()=> res({ ok:false, e:nameOf(rq.error) });
+  }catch(e){ res({ ok:false, e:nameOf(e) }); } }), 6000, { ok:false, e:'timeout' }); }
+function sessionsOfLog(events){ // ログ上の各セッションの状態: ACTIVE(開始のみ)/ FINISHED / ABANDONED
+  const m = new Map();
+  for(const e of events){ if(!e.sid) continue;
+    if(e.kind==='session_start') m.set(e.sid, { sid:e.sid, status:'ACTIVE', market_date:e.market_date || null, market:e.market || null, n0:e.n });
+    else if(e.kind==='session_end' && m.has(e.sid)) m.get(e.sid).status = 'FINISHED';
+    else if(e.kind==='session_abandoned' && m.has(e.sid) && m.get(e.sid).status==='ACTIVE') m.get(e.sid).status = 'ABANDONED'; }
+  return m;
+}
+
+/* ---------- 判断(decision)の入力検査と、参照(evidence / counter_evidence)の照合 ---------- */
+const RAT_KEYS = ['stance','same_as_prev','recognitions','evidence','counter_evidence','interpretation','expectation','invalidation'];
+const REF_FIELDS = { M1:['t','field','value'], M5:['t','forming','field','value'], IND:['tf','name','t','value'], ECON:['source','date','time','event'], HOLIDAY:['date'], RED_LINE:['value'], ACCOUNT:['what','id'] };
+const BAR_FIELDS = ['o','h','l','c'];
+function textArg(v, name, max){ if(typeof v!=='string') throw bad('INVALID_ARGUMENT', name+' は文字列で指定してください'); const s = v.trim(); if(!s) throw bad('INVALID_ARGUMENT', name+' が空です'); if(s.length > max) throw bad('OUT_OF_RANGE', name+' は '+max+' 文字までです', { length:s.length }); if(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/.test(s)) throw bad('INVALID_ARGUMENT', name+' に、使えない制御文字があります'); return s; }
+function finArg(v, name){ if(typeof v!=='number' || !isFinite(v)) throw bad('INVALID_ARGUMENT', name+' は有限の数値です'); return v; }
+function parseRef(r, where){
+  if(!isObj(r) || typeof r.kind!=='string' || !REF_FIELDS[r.kind]) throw bad('INVALID_ARGUMENT', where+' の kind が不正です', { allowed:Object.keys(REF_FIELDS) });
+  onlyKeys(r, ['kind', 'note', ...REF_FIELDS[r.kind]], where);
+  const o = { kind:r.kind }; if(r.note!==undefined) o.note = textArg(r.note, where+'.note', LIM.REF_NOTE);
+  const needT = ()=>{ if(!validKey(r.t)) throw bad('INVALID_TIME', where+'.t は "YYYY-MM-DD HH:MM" の実在する日時です', { got:prim(r.t) }); o.t = r.t; };
+  const optFV = ()=>{ if(r.field!==undefined){ if(!BAR_FIELDS.includes(r.field)) throw bad('INVALID_ARGUMENT', where+'.field は o / h / l / c です'); o.field = r.field; } if(r.value!==undefined) o.value = finArg(r.value, where+'.value'); if((o.value!==undefined) !== (o.field!==undefined) && r.kind!=='IND' && r.kind!=='RED_LINE') throw bad('INVALID_ARGUMENT', where+': field と value は、セットで指定してください'); };
+  if(r.kind==='M1'){ needT(); optFV(); }
+  else if(r.kind==='M5'){ needT(); optFV(); if(r.forming!==undefined){ if(typeof r.forming!=='boolean') throw bad('INVALID_ARGUMENT', where+'.forming は true / false です'); o.forming = r.forming; } }
+  else if(r.kind==='IND'){ needT(); if(r.tf!=='M5' && r.tf!=='M1') throw bad('INVALID_ARGUMENT', where+'.tf は "M5" か "M1" です'); o.tf = r.tf; const names = r.tf==='M5' ? IND_NAMES : M1_IND_NAMES; if(typeof r.name!=='string' || !names.includes(r.name)) throw bad('INVALID_ARGUMENT', where+'.name が不正です', { allowed:names }); o.name = r.name; if(r.value!==undefined) o.value = finArg(r.value, where+'.value'); }
+  else if(r.kind==='ECON'){ if(r.source!=='MINKABU' && r.source!=='MQL5') throw bad('INVALID_ARGUMENT', where+'.source は "MINKABU" か "MQL5" です'); o.source = r.source; if(!validDate(r.date)) throw bad('INVALID_TIME', where+'.date は実在する日付です'); o.date = r.date; if(typeof r.time!=='string' || !/^\d{1,2}:\d{2}$/.test(r.time)) throw bad('INVALID_TIME', where+'.time は HH:MM です'); o.time = r.time.length===4 ? '0'+r.time : r.time; o.event = textArg(r.event, where+'.event', 160); }
+  else if(r.kind==='HOLIDAY'){ if(!validDate(r.date)) throw bad('INVALID_TIME', where+'.date は実在する日付です'); o.date = r.date; }
+  else if(r.kind==='RED_LINE'){ o.value = finArg(r.value, where+'.value'); }
+  else if(r.kind==='ACCOUNT'){ if(r.what!=='position' && r.what!=='closed') throw bad('INVALID_ARGUMENT', where+'.what は "position" か "closed" です'); o.what = r.what; if(typeof r.id!=='string' || !r.id || r.id.length>80) throw bad('INVALID_ARGUMENT', where+'.id が不正です'); o.id = r.id; }
+  return o;
+}
+function refList(v, name, max){ if(v===undefined) return []; if(!Array.isArray(v)) throw bad('INVALID_ARGUMENT', name+' は配列です'); if(v.length > max) throw bad('OUT_OF_RANGE', name+' は '+max+' 件までです', { got:v.length }); return v.map((r, i)=> parseRef(r, name+'['+i+']')); }
+function parseDecision(op, d){
+  const kind = op==='enter' ? 'ENTER' : op==='close' ? 'CLOSE' : op==='finish' ? 'FINISH' : 'STEP';
+  if(d===undefined){ if(kind==='ENTER' || kind==='CLOSE') throw bad('DECISION_REQUIRED', op+' には、判断の根拠(decision)が必要です'); return null; }
+  if(!isObj(d)) throw bad('INVALID_ARGUMENT', 'decision はオブジェクトです');
+  onlyKeys(d, RAT_KEYS, 'decision');
+  if(d.same_as_prev!==undefined){
+    if(d.same_as_prev!==true || Object.keys(d).length!==1) throw bad('INVALID_ARGUMENT', 'same_as_prev は true だけを指定します(他の項目とは併用できません)');
+    if(kind==='ENTER' || kind==='CLOSE') throw bad('DECISION_FULL_REQUIRED', op+' は、判断の内容を書いてください(same_as_prev は使えません)');
+    return { kind, same_as_prev:true };
+  }
+  let stance = 'WAIT'; if(d.stance!==undefined){ if(kind!=='STEP') throw bad('INVALID_ARGUMENT', 'stance は step だけで指定できます'); if(d.stance!=='WAIT' && d.stance!=='PASS') throw bad('INVALID_ARGUMENT', 'stance は "WAIT"(待ち)か "PASS"(見送り)です'); stance = d.stance; }
+  const o = { kind:kind==='STEP' ? stance : kind, same_as_prev:false };
+  if(d.recognitions!==undefined){ if(!Array.isArray(d.recognitions)) throw bad('INVALID_ARGUMENT', 'recognitions は文字列の配列です'); if(d.recognitions.length > LIM.REC_MAX) throw bad('OUT_OF_RANGE', 'recognitions は '+LIM.REC_MAX+' 件までです'); o.recognitions = d.recognitions.map((x, i)=> textArg(x, 'recognitions['+i+']', LIM.RAT_ITEM)); } else o.recognitions = [];
+  o.evidence = refList(d.evidence, 'evidence', LIM.EVI_MAX); o.counter_evidence = refList(d.counter_evidence, 'counter_evidence', LIM.CEV_MAX);
+  o.interpretation = d.interpretation===undefined ? null : textArg(d.interpretation, 'interpretation', LIM.RAT_LONG);
+  o.expectation = d.expectation===undefined ? null : textArg(d.expectation, 'expectation', LIM.RAT_MID);
+  o.invalidation = d.invalidation===undefined ? null : textArg(d.invalidation, 'invalidation', LIM.RAT_MID);
+  const miss = [], need = (c, n)=>{ if(!c) miss.push(n); };
+  if(o.kind==='ENTER'){ need(o.recognitions.length>=1, 'recognitions'); need(o.evidence.length>=1, 'evidence'); need(o.interpretation, 'interpretation'); need(o.expectation, 'expectation'); need(o.invalidation, 'invalidation'); }
+  else if(o.kind==='CLOSE'){ need(o.evidence.length>=1, 'evidence'); need(o.interpretation, 'interpretation'); }
+  else if(o.kind==='PASS'){ need(o.recognitions.length>=1, 'recognitions'); need(o.counter_evidence.length>=1, 'counter_evidence'); need(o.invalidation, 'invalidation'); }
+  else { need(o.recognitions.length || o.evidence.length || o.counter_evidence.length || o.interpretation || o.expectation || o.invalidation, 'いずれか1項目'); }
+  if(miss.length) throw bad('DECISION_INCOMPLETE', o.kind+' の判断に、必要な項目が足りません', { missing:miss, kind:o.kind });
+  return o;
+}
+// 参照の照合: サーバーが「その時点で公開された値」に解決して保存する。未来・形成中のM5の確定扱い・値の不一致は、拒否(状態は変えない)
+const REF_TOL = 5e-8;
+function refBad(code, msg, where, ref, extra){ return bad(code, msg, Object.assign({ where, ref }, extra || {})); }
+function findM1(rs, key){ const idx = rs.cursor1mIdx; for(let i=idx, n=0; i>=0 && n<6000; i--, n++){ const k = ckey(rs.oneMin[i]); if(k===key) return rs.oneMin[i]; if(k < key) break; } return null; }
+function m1SeriesOf(rs){ const idx = rs.cursor1mIdx, W = M1_PANE_STYLE.MAX_BARS + M1_PANE_STYLE.IND_WARM, from = Math.max(0, idx - W + 1); return { from, series:rs.oneMin.slice(from, idx + 1).map(c=> ({ date:c.date, time:c.time, o:c.o, h:c.h, l:c.l, c:c.c })), W }; }
+function m1IndVal(ind, name, t){ if(name==='bb2_upper' || name==='bb2_lower' || name==='bb3_upper' || name==='bb3_lower'){ const m = ind.bbMid[t], sd = ind.bbStd[t]; if(m==null || sd==null) return null; const sg = name.startsWith('bb2') ? 2 : 3; return name.endsWith('upper') ? m + sg*sd : m - sg*sd; } const a = ind[name]; return Array.isArray(a) ? a[t] : null; }
+function resolveRefs(rs, refs, where){
+  if(!refs.length) return [];
+  const cursor = cursorOf(rs), out = []; let b5 = null, m1s = null, m1i = null, m5i = null;
+  const getB5 = ()=>{ if(!b5){ const b = build5mFrom1m(rs.oneMin, rs.cursor1mIdx); b5 = { closed:b.closed, forming:b.forming, real:b.forming ? b.closed.concat([b.forming]) : b.closed }; } return b5; };
+  refs.forEach((r, i)=>{
+    const w = where+'['+i+']', res = { ref:r };
+    if(r.t!==undefined && r.t > cursor) throw refBad('EVIDENCE_INVALID', '未来の時刻は参照できません(判断時点の cursor は '+cursor+')', w, r, { reason:'FUTURE_TIME', cursor });
+    const chk = (bar)=>{ if(r.field!==undefined){ const pub = bar[r.field]; if(Math.abs(pub - r.value) > REF_TOL) throw refBad('EVIDENCE_MISMATCH', '参照の値が、公開された値と一致しません', w, r, { reason:'VALUE_MISMATCH', published:pub, claimed:r.value }); } };
+    if(r.kind==='M1'){ const c = findM1(rs, r.t); if(!c) throw refBad('EVIDENCE_INVALID', 'その時刻の1分足は、公開済みの範囲にありません', w, r, { reason:'NOT_FOUND' }); chk(c); res.resolved = { t:r.t, o:c.o, h:c.h, l:c.l, c:c.c }; }
+    else if(r.kind==='M5'){ const B = getB5(), c = B.closed.find(x=> ckey(x)===r.t);
+      if(c){ if(r.forming===true) throw refBad('EVIDENCE_INVALID', '確定済みの足に forming:true は指定できません', w, r, { reason:'NOT_FORMING' }); chk(c); res.resolved = { t:r.t, o:c.o, h:c.h, l:c.l, c:c.c, status:'closed' }; }
+      else if(B.forming && ckey(B.forming)===r.t){ if(r.forming!==true) throw refBad('EVIDENCE_INVALID', '形成中のM5は、確定足としては参照できません(forming:true を指定してください)', w, r, { reason:'FORMING_NOT_CLOSED' }); chk(B.forming); res.resolved = { t:r.t, o:B.forming.o, h:B.forming.h, l:B.forming.l, c:B.forming.c, status:'forming' }; }
+      else throw refBad('EVIDENCE_INVALID', 'その時刻の5分足は、公開済みの範囲にありません', w, r, { reason:'NOT_FOUND' }); }
+    else if(r.kind==='IND'){ let v = null, st = 'closed';
+      if(r.tf==='M5'){ const B = getB5(); if(!m5i) m5i = computeIndicatorsFor(B.real.map(c=> ({ date:c.date, time:c.time, o:c.o, h:c.h, l:c.l, c:c.c }))); const j = B.real.findIndex(x=> ckey(x)===r.t); if(j<0) throw refBad('EVIDENCE_INVALID', 'その時刻の5分足は、公開済みの範囲にありません', w, r, { reason:'NOT_FOUND' }); if(B.forming && j===B.real.length-1) st = 'forming'; v = m5i[r.name] ? m5i[r.name][j] : null; }
+      else { if(!m1s){ m1s = m1SeriesOf(rs); m1i = computeIndicatorsFor(m1s.series); } const j = m1s.series.findIndex(x=> ckey(x)===r.t); if(j<0) throw refBad('EVIDENCE_INVALID', 'その時刻の1分足は、指標の計算範囲にありません', w, r, { reason:'NOT_FOUND' }); st = 'm1'; v = m1IndVal(m1i, r.name, j); }
+      v = r7(v); if(v===null) throw refBad('EVIDENCE_INVALID', 'その時点では、指標の値がありません(助走が足りません)', w, r, { reason:'NO_VALUE' });
+      if(r.value!==undefined && Math.abs(v - r.value) > REF_TOL) throw refBad('EVIDENCE_MISMATCH', '参照の値が、公開された値と一致しません', w, r, { reason:'VALUE_MISMATCH', published:v, claimed:r.value });
+      res.resolved = { tf:r.tf, name:r.name, t:r.t, value:v, status:st }; }
+    else if(r.kind==='ECON'){ const e = econBlock(rs, cursor, { before_minutes:LIM.ECON_MIN_MAX, after_minutes:LIM.ECON_MIN_MAX }, rs.sessionDate); let f = null;
+      for(const s of e.block.sources){ for(const ev of s.events){ if(s.source===r.source && ev.date===r.date && ev.time===r.time && ev.event===r.event){ f = ev; break; } } if(f) break; }
+      if(!f) throw refBad('EVIDENCE_INVALID', 'その経済指標は、取り込み済みの予定(cursor の前後 24 時間)にありません', w, r, { reason:'NOT_FOUND' });
+      res.resolved = { source:f.source, date:f.date, time:f.time, event:f.event, country:f.country, importance:f.importance, previous:f.previous, forecast:f.forecast, relative_minutes:f.relative_minutes, scheduled_time_passed:f.scheduled_time_passed, previous_forecast_caveat:ECON_CAVEAT }; }
+    else if(r.kind==='HOLIDAY'){ const h = holidayBlock(rs, cursor, rs.sessionDate), rec = (h.records || []).find(x=> x.date===r.date); if(!rec) throw refBad('EVIDENCE_INVALID', 'その日の祝日の記録は、取り込み済みのデータにありません', w, r, { reason:'NOT_FOUND', status:h.status }); res.resolved = rec; }
+    else if(r.kind==='RED_LINE'){ const ok = (rs.redLines || []).some(v=> Math.abs(v - r.value) < 1e-9); if(!ok) throw refBad('EVIDENCE_INVALID', '設定済みの赤線にありません', w, r, { reason:'NOT_FOUND', red_lines:(rs.redLines || []).map(fin) }); res.resolved = { value:r.value }; }
+    else if(r.kind==='ACCOUNT'){ const p = r.what==='position' ? rs.positions.find(x=> x.id===r.id) : rs.closedTrades.find(x=> x.id===r.id); if(!p) throw refBad('EVIDENCE_INVALID', 'その '+r.what+' は、存在しません', w, r, { reason:'NOT_FOUND' }); res.resolved = r.what==='position' ? tradeView(p) : closedView(p); }
+    out.push(res);
+  });
+  return out;
+}
+function bodyZone(resolvedBars){ // NY赤線の研究ルール(R-NY-001): 参照した足の実体(始値・終値)の上下端と幅。記録のみ(値の範囲の検査・強制はしない)
+  if(!resolvedBars.length) return null; let hi = -Infinity, lo = Infinity;
+  for(const b of resolvedBars){ hi = Math.max(hi, b.o, b.c); lo = Math.min(lo, b.o, b.c); }
+  return { body_high:r7(hi), body_low:r7(lo), width_pips:Math.round((hi - lo) * 10000 * 10) / 10, bars:resolvedBars.length };
+}
+
+/* ---------- エンジンの値の写し(エンジンが持つ値だけ。AI側では計算しない) ---------- */
+function tradeView(p){ return { id:prim(p.id), direction:prim(p.direction), entry_time:prim(p.entryDate)+' '+prim(p.entryTime), entry_price:fin(p.entryPrice) }; }
+function closedView(p){ return Object.assign(tradeView(p), { exit_time:prim(p.exitDate)+' '+prim(p.exitTime), exit_price:fin(p.exitPrice), pips:fin(p.pips), auto_stop_loss:!!p.autoStopLoss }); }
+function runView(rs){ let r = null; try{ r = rs.practiceRunId ? replayPracticeFindRun(rs.practiceRunId) : null; }catch(e){ r = null; } if(!r) return null;
+  return { practice_run_id:prim(r.practice_run_id), practice_iteration:prim(r.practice_iteration), state:prim(r.completion_state || 'COMPLETED'), trade_count:prim(r.trade_count), open_count:prim(r.open_count), gross_pips:fin(r.gross_pips), net_pips:fin(r.net_pips), cost_model:prim(r.cost_model) }; }
+async function settleSave(){ for(let i=0; i<60; i++){ let p = null; try{ p = replayAutosaveState.promise; }catch(e){ p = null; } if(!p) return true; try{ await p; }catch(e){} } return false; }
+function runCheck(rs, want){ const r = runView(rs); if(!r) return { ok:false, why:'RUN_MISSING' }; if(r.state!==want) return { ok:false, why:'RUN_STATE:'+r.state, run:r }; if(r.open_count!==rs.positions.length) return { ok:false, why:'RUN_OPEN_COUNT:'+r.open_count+'/'+rs.positions.length, run:r }; if(r.trade_count!==rs.closedTrades.length) return { ok:false, why:'RUN_TRADE_COUNT:'+r.trade_count+'/'+rs.closedTrades.length, run:r }; return { ok:true, run:r }; }
+function blockReason(rs){ const cur = cursorOf(rs); if(cur < rs.sessionDate+' '+rs.openTime) return 'BEFORE_OPEN'; if(frontierOf(rs) > cur) return 'BEHIND_FRONTIER'; if(!(rs.redLines && rs.redLines.length) && !replayRedLinesLocked()) return 'NO_RED_LINES'; return 'ENGINE_BLOCKED'; }
+
+function m1IndBlock(rs, idx, args){ // 1分足の指標: 人間用の1分足ペインと同じ定義(computeIndicatorsFor を Raw M1 の値のコピーに適用。助走は MAX_BARS + IND_WARM)
+  const ms = m1SeriesOf(rs), series = ms.series, L = series.length, n = Math.min(args.m1_ind_bars, L), names = args.m1_indicators, ind = computeIndicatorsFor(series), keys = [], values = {};
+  names.forEach(nm=>{ values[nm] = []; });
+  for(let t = L - n; t < L; t++){ keys.push(ckey(series[t])); for(const nm of names) values[nm].push(r7(m1IndVal(ind, nm, t))); }
+  return { timeframe:'M1', definition:'人間用の1分足ペインと同じ: computeIndicatorsFor を、Raw M1(cursorまで+助走)の値のコピーに適用。ボリンジャー = 20期間SMA(ma20)± 2σ・3σ', warmup:{ requested_bars:ms.W, available_bars:L, note:L < ms.W ? 'データの先頭に近く、助走が足りません。長い移動平均(mt4h など)は null になることがあります' : null }, n, precision:'小数7桁', keys, values };
+}
+
+/* ---------- 差分応答(キー=時刻で突き合わせる。確定した値も後から改定される指標があるため、「末尾に追加」だけでは足りない) ---------- */
+const sameBar = (a, b)=> a.length===b.length && a.every((v, i)=> v===b[i]);
+function keyedDiff(B, N, keyOf, same){
+  const bm = new Map(); B.forEach((x, i)=> bm.set(keyOf(x), i));
+  const add = [], chg = []; let seenNew = false, orderOk = true;
+  N.forEach((x, i)=>{ const j = bm.get(keyOf(x)); if(j===undefined){ add.push(x); seenNew = true; } else { if(seenNew) orderOk = false; if(!same(B[j], x)) chg.push([i, x]); } });
+  return { n:N.length, add, chg, orderOk };
+}
+function applyKeyed(Bl, d){ let L = Bl.concat(d.add); L = d.n > 0 ? L.slice(-d.n) : []; for(const [i, x] of d.chg) L[i] = x; return L; }
+function diffInd(Bi, Ni){
+  const kd = keyedDiff(Bi.keys, Ni.keys, k=> k, (a, b)=> a===b), bm = new Map(Bi.keys.map((k, i)=> [k, i])), values = {};
+  for(const nm of Object.keys(Ni.values)){ const bv = Bi.values[nm] || [], nv = Ni.values[nm], chg = [];
+    Ni.keys.forEach((k, i)=>{ const j = bm.get(k); if(j!==undefined && bv[j]!==nv[i]){ const lc = chg[chg.length - 1]; // 隣り合う位置が同じ値に変わった時は、範囲 [開始, 終了, 値] にまとめる(mt4h などの階段状の指標で、応答が膨らまないように)
+        if(lc && lc.length===2 && lc[0]===i-1 && lc[1]===nv[i]) chg[chg.length - 1] = [lc[0], i, nv[i]]; else if(lc && lc.length===3 && lc[1]===i-1 && lc[2]===nv[i]) lc[1] = i; else chg.push([i, nv[i]]); } });
+    values[nm] = { add:nv.slice(nv.length - kd.add.length), chg }; }
+  const meta = x=>{ const o = Object.assign({}, x); delete o.keys; delete o.values; return o; };
+  const d = { n:Ni.keys.length, keys_add:kd.add, values }; if(canon(meta(Bi)) !== canon(meta(Ni))) d.meta = meta(Ni);
+  return d;
+}
+function applyInd(Bi, d){
+  const R = Object.assign({}, Bi, d.meta || {}); R.keys = d.n > 0 ? Bi.keys.concat(d.keys_add).slice(-d.n) : []; R.values = {};
+  for(const nm of Object.keys(d.values)){ let L = (Bi.values[nm] || []).concat(d.values[nm].add); L = d.n > 0 ? L.slice(-d.n) : []; for(const c of d.values[nm].chg){ if(c.length===3){ for(let i = c[0]; i <= c[1]; i++) L[i] = c[2]; } else L[c[0]] = c[1]; } R.values[nm] = L; }
+  return R;
+}
+function econStatic(e){ return canon(JSON.parse(JSON.stringify(e), (k, v)=> (k==='relative_minutes' || k==='scheduled_time_passed') ? undefined : v)); }
+function econRel(e){ const r = []; for(const s of e.sources) for(const ev of s.events) r.push(ev.relative_minutes===undefined ? null : ev.relative_minutes); return r; }
+function applyDelta(B, d){
+  if(d.full) return d.full;
+  const R = JSON.parse(JSON.stringify(B)); R.current_m1 = d.current_m1; if(d.session) R.session = d.session;
+  if(d.m1){ R.m1.bars = applyKeyed(B.m1.bars, d.m1); for(const k of ['requested','returned','available_before_cursor','gaps']) R.m1[k] = d.m1[k]; }
+  if(d.m5){ R.m5.closed = applyKeyed(B.m5.closed, d.m5); for(const k of ['requested','returned_closed','closed_available','gaps','forming']) R.m5[k] = d.m5[k]; }
+  for(const sec of ['indicators','indicators_m1']) if(d[sec]) R[sec] = applyInd(B[sec], d[sec]);
+  if(d.ref_window) R.ref_window = d.ref_window;
+  if(d.econ){ if(d.econ.replace) R.econ = d.econ.replace; else { let i = 0; for(const s of R.econ.sources) for(const ev of s.events){ const v = d.econ.rel[i++]; ev.relative_minutes = v; ev.scheduled_time_passed = v===null ? null : v <= 0; } } }
+  if(d.holiday) R.holiday = d.holiday; if(d.account) R.account = d.account;
+  if('truncated' in d){ if(d.truncated) R.truncated = d.truncated; else delete R.truncated; }
+  return R;
+}
+function makeDelta(B, N){
+  const d = { current_m1:N.current_m1 };
+  if(canon(B.session) !== canon(N.session)) d.session = N.session;
+  if(N.m1 && B.m1){ const k = keyedDiff(B.m1.bars, N.m1.bars, x=> x[0], sameBar); d.m1 = { requested:N.m1.requested, returned:N.m1.returned, available_before_cursor:N.m1.available_before_cursor, gaps:N.m1.gaps, n:k.n, add:k.add, chg:k.chg }; }
+  if(N.m5 && B.m5){ const k = keyedDiff(B.m5.closed, N.m5.closed, x=> x[0], sameBar); d.m5 = { requested:N.m5.requested, returned_closed:N.m5.returned_closed, closed_available:N.m5.closed_available, gaps:N.m5.gaps, forming:N.m5.forming, n:k.n, add:k.add, chg:k.chg }; }
+  for(const sec of ['indicators','indicators_m1']) if(N[sec] && B[sec]) d[sec] = diffInd(B[sec], N[sec]);
+  if(N.ref_window && canon(B.ref_window) !== canon(N.ref_window)) d.ref_window = N.ref_window;
+  if(N.econ && B.econ){ if(econStatic(B.econ) === econStatic(N.econ)){ if(canon(econRel(B.econ)) !== canon(econRel(N.econ))) d.econ = { rel:econRel(N.econ) }; } else d.econ = { replace:N.econ }; }
+  if(N.holiday && canon(B.holiday) !== canon(N.holiday)) d.holiday = N.holiday;
+  if(N.account && canon(B.account) !== canon(N.account)) d.account = N.account;
+  if(canon(B.truncated || null) !== canon(N.truncated || null)) d.truncated = N.truncated || null;
+  let ok = false; try{ ok = canon(applyDelta(B, d)) === canon(N); }catch(e){ ok = false; }
+  if(!ok) return { full:N, fallback:'FULL(差分の自己検査が一致しなかったため、完全な観察を返します)' };
+  return d;
+}
+function snapOf(rs, args){ const obs = buildObservation(rs, args, { m1:args.m1_bars, m5:args.m5_bars }); return { id:sha256hex(canon({ a:args, o:obs })).slice(0, 16), args, obs, cursor:cursorOf(rs) }; }
+
+/* ---------- 判断時点の情報(サーバーが付ける。AIが最後に受け取った状態=スナップショットから作る) ---------- */
+function lastVals(v){ const o = {}; for(const k of Object.keys(v)){ const a = v[k]; o[k] = Array.isArray(a) && a.length ? a[a.length-1] : null; } return o; }
+function ctxOf(s){
+  const sv = s.served; if(!sv) return null; const o = sv.obs, c = { snapshot:sv.id, cursor:sv.cursor, current_m1:o.current_m1 };
+  if(o.m1) c.m1_last = o.m1.bars.slice(-3);
+  if(o.m5){ c.m5_forming = o.m5.forming; c.m5_last_closed = o.m5.closed.slice(-3); }
+  if(o.indicators){ c.ind_m5_last = lastVals(o.indicators.values); c.ind_m5_last_key = o.indicators.keys.length ? o.indicators.keys[o.indicators.keys.length-1] : null; }
+  if(o.indicators_m1){ c.ind_m1_last = lastVals(o.indicators_m1.values); c.ind_m1_last_key = o.indicators_m1.keys.length ? o.indicators_m1.keys[o.indicators_m1.keys.length-1] : null; }
+  if(o.econ){ c.econ = { window:o.econ.window, sources:o.econ.sources.map(x=> ({ source:x.source, status:x.status, events:x.events.slice().sort((p, q)=> Math.abs(p.relative_minutes===null ? 1e9 : p.relative_minutes) - Math.abs(q.relative_minutes===null ? 1e9 : q.relative_minutes)).slice(0, 12), previous_forecast_caveat:x.previous_forecast_caveat || null })) }; }
+  if(o.holiday) c.holiday = { status:o.holiday.status, records:o.holiday.records };
+  if(o.account) c.account = o.account;
+  return c;
+}
+
+/* ---------- 状態を変える op の共通部分 ---------- */
+function needSession(req){
+  const s = aip.session;
+  if(!s) throw bad('SESSION_REQUIRED', 'セッションがありません。先に start してください');
+  if(req.session_id===undefined) throw bad('SESSION_REQUIRED', 'session_id を指定してください', { session_id:s.id });
+  if(req.session_id !== s.id) throw bad('SESSION_UNKNOWN', 'session_id が、現在のセッションと違います', { session_id:s.id });
+  if(!sessionAlive()) throw bad('SESSION_LOST', 'セッションが、AI練習の外で置き換えられたか、失われました。start からやり直してください');
+  return s;
+}
+function gateMut(req){ // 通し番号の判定(journal に依らない。最高到達番号 hw で、古い要求・飛んだ要求を実行しない)
+  const s = needSession(req), n = req.req_no;
+  if(n <= s.hw){
+    if(s.last && s.last.request_id===req.request_id && s.last.canon===req.canon) return { replay:s.last.text };
+    throw bad('REQUEST_STALE', '番号 '+n+' は、実行済みの範囲(hw='+s.hw+')です。この要求は実行しません。observe で現在の状態を確認し、次の番号(hw+1)で送り直してください', { req_no:n, hw:s.hw, cursor:cursorOf(s.rs), snapshot:s.served ? s.served.id : null });
+  }
+  if(n > s.hw + 1) throw bad('REQUEST_GAP', '番号が飛んでいます(次は '+(s.hw + 1)+')。実行しません', { req_no:n, hw:s.hw, expected_next:s.hw + 1 });
+  return null;
+}
+function markDegraded(s, code, msg){ if(s.status!=='DEGRADED'){ s.status = 'DEGRADED'; s.degraded = { code, message:String(msg || '').slice(0, 200), at:new Date().toISOString() }; } }
+function decisionFor(req, s){
+  const dec = req.args.decision, out = { stance:null, sameAsPrev:false, prevId:null, rootId:null, rationale:null, resolved:null, implicit:false, prevStance:null, stanceChanged:false };
+  if(!dec){ out.stance = req.op==='step' ? 'WAIT' : 'FINISH'; out.implicit = true; return out; }
+  if(dec.same_as_prev){ if(!s.prevDec) throw bad('NO_PREVIOUS_DECISION', 'same_as_prev で参照できる、前の判断がありません'); out.sameAsPrev = true; out.prevId = s.prevDec.id; out.rootId = s.prevDec.root; out.stance = 'SAME_AS_PREV'; out.prevStance = s.prevDec.stance; return out; }
+  const ev = resolveRefs(s.rs, dec.evidence, 'evidence'), cv = resolveRefs(s.rs, dec.counter_evidence, 'counter_evidence');
+  out.stance = dec.kind; out.prevId = s.prevDec ? s.prevDec.id : null; out.prevStance = s.prevDec ? s.prevDec.stance : null; out.stanceChanged = !!(s.prevDec && STANCES.includes(s.prevDec.stance) && s.prevDec.stance !== dec.kind); out.rationale = { recognitions:dec.recognitions, evidence:dec.evidence, counter_evidence:dec.counter_evidence, interpretation:dec.interpretation, expectation:dec.expectation, invalidation:dec.invalidation }; out.resolved = { evidence:ev, counter_evidence:cv };
+  return out;
+}
+const STANCES = ['WAIT','PASS','ENTER','CLOSE','FINISH']; // 「判断が変わった」の比較に使う stance(BASELINE は、判断ではないので含めない)
+const idsOf = rs=> rs.positions.map(p=> p.id);
+function specBaseline(req, s){
+  const rs = s.rs, a = req.args;
+  if(s.baseline) throw bad('BASELINE_ALREADY_SET', '所感と赤線は、設定済みです(最初の1本を送る前に1回だけ設定できます)');
+  if(!replayAtStartState() || rs.obsLock || (rs.redLines && rs.redLines.length)) throw bad('NOT_START_STATE', '所感と赤線の設定は、最初の1本を送る前(開始状態)にだけできます');
+  const px = rs.oneMin[rs.cursor1mIdx].c;
+  for(const p of a.red_lines){ if(!(px > 0) || Math.abs(p - px) / px > LIM.RL_RANGE) throw bad('RED_LINE_OUT_OF_RANGE', '赤線の価格が、現在値から離れすぎています(桁の間違いの確認です。取引ルールではありません)', { price:p, current:px, limit_ratio:LIM.RL_RANGE }); }
+  let basis = null;
+  if(a.red_line_basis){ basis = [];
+    a.red_line_basis.forEach((rb, i)=>{
+      if(!a.red_lines.some(p=> Math.abs(p - rb.price) < 1e-9)) throw bad('INVALID_ARGUMENT', 'red_line_basis['+i+'].price は、red_lines のどれかと同じ値にしてください');
+      const res = resolveRefs(rs, rb.refs, 'red_line_basis['+i+'].refs'), bars = res.filter(x=> x.ref.kind==='M5' || x.ref.kind==='M1').map(x=> x.resolved), zone = bodyZone(bars);
+      basis.push({ price:rb.price, rule:rb.rule, note:rb.note, refs:res, zone, price_in_body_range:zone ? (rb.price >= zone.body_low - 1e-9 && rb.price <= zone.body_high + 1e-9) : null, enforced:false, note_en:'record only: the engine does not enforce this research rule' }); });
+  }
+  const form0 = Object.assign({}, replayObsForm(rs));
+  return { action:'BASELINE', stance:'BASELINE', argsRec:{ red_lines:a.red_lines.slice() }, rationale:{ facts:a.facts, interpretation:a.interpretation, expectation:a.expectation }, resolved:{ red_line_basis:basis }, sameAsPrev:false, prevId:null, implicit:false,
+    before:()=> ({ red:(rs.redLines || []).slice() }),
+    run:()=>{ const f = replayObsForm(rs); f.facts = a.facts; f.interpretation = a.interpretation; f.expectation = a.expectation; for(const p of a.red_lines) setReplayRedLine(p); },
+    check:()=>{ const red = rs.redLines || [], f = replayObsForm(rs);
+      if(red.length===a.red_lines.length && red.every((v, i)=> v===a.red_lines[i]) && f.facts===a.facts && f.interpretation===a.interpretation && f.expectation===a.expectation) return { st:'OK', effects:{ red_lines:red.map(fin), observation:'記録しました(確定は、最初の step の直前に、既存の仕組みで行われます)' } };
+      try{ clearReplayRedLines(); const f2 = replayObsForm(rs); f2.facts = form0.facts; f2.interpretation = form0.interpretation; f2.expectation = form0.expectation; }catch(e){}
+      return (rs.redLines || []).length===0 ? { st:'REJECTED', code:'BASELINE_REJECTED', msg:'赤線を設定できませんでした(エンジンが受け付けませんでした)。状態は元に戻しました', detail:{ red_lines:red.map(fin) } } : { st:'UNEXPECTED', code:'BASELINE_PARTIAL', msg:'赤線の一部だけが設定された状態です' }; },
+    commit:(did)=>{ s.baseline = { red_lines:a.red_lines.slice(), decision_id:did }; s.prevDec = { id:did, root:did, stance:'BASELINE' }; } };
+}
+function specStep(req, s){
+  const rs = s.rs; if(!s.baseline) throw bad('BASELINE_REQUIRED', '先に set_baseline(所感と赤線)を設定してください');
+  if(replayAtEnd()) throw bad('SESSION_END', '最終足です。保有が無ければ finish してください');
+  if(rs.positions.length && rs.cursor1mIdx + 1 >= rs.max1mIdx) throw bad('STEP_WOULD_END_WITH_OPEN_POSITIONS', '最終足の1本前です。保有ポジションが残ったまま最終足に進むと、既存エンジンは Run を保有ありのまま自動で COMPLETED にします。先に close してください', { open_positions:rs.positions.length });
+  const d = decisionFor(req, s);
+  return Object.assign(d, { action:'STEP', argsRec:{}, 
+    before:()=> ({ idx:rs.cursor1mIdx, pos:rs.positions.length, closed:rs.closedTrades.length }),
+    run:async()=>{ replayKeyStep(1); await settleSave(); },
+    check:(b)=>{ const same = rs.positions.length===b.pos && rs.closedTrades.length===b.closed;
+      if(rs.cursor1mIdx===b.idx && same) return { st:'REJECTED', code:'STEP_BLOCKED', msg:'エンジンが、1本送りを受け付けませんでした(状態は変わっていません)', detail:{ reason:blockReason(rs) } };
+      if(rs.cursor1mIdx!==b.idx + 1 || !same) return { st:'UNEXPECTED', code:'STEP_UNEXPECTED_STATE', msg:'1本送りの結果が想定と違います(cursor / 保有 / 決済済みの数)' };
+      const eff = { moved_to:cursorOf(rs), bars:1, at_end:replayAtEnd() };
+      if(eff.at_end){ // 取引が1件もない練習では、エンジンは Run を作らない(finish が replayPracticeSave で、0取引の Run を作る)。Run がある時だけ、COMPLETED と件数を確かめる
+        if(rs.practiceRunId){ const c = runCheck(rs, 'COMPLETED'); if(!c.ok) return { st:'UNEXPECTED', code:'RUN_SAVE_MISMATCH', msg:'最終足でのRunの確認に失敗: '+c.why }; eff.run = c.run; } else eff.run = null;
+        eff.next = '最終足に到達しました。finish を呼んで、確認と記録を終えてください'; }
+      return { st:'OK', effects:eff }; },
+    commit:()=>{ s.stepped++; } });
+}
+function specEnter(req, s){
+  const rs = s.rs, a = req.args; if(!s.baseline) throw bad('BASELINE_REQUIRED', '先に set_baseline(所感と赤線)を設定してください');
+  if(replayAtStartState()) throw bad('ENTER_BEFORE_OPEN', '開始位置(市場開始の前)では、売買できません。最初の step を送ってください');
+  if(replayAtEnd()) throw bad('SESSION_END', '最終足では、Entry できません。finish してください');
+  const d = decisionFor(req, s);
+  return Object.assign(d, { action:'ENTER', argsRec:{ direction:a.direction },
+    before:()=> ({ ids:idsOf(rs), closed:rs.closedTrades.length }),
+    run:async()=>{ replayEnter(a.direction); await settleSave(); },
+    check:(b)=>{ const added = rs.positions.filter(p=> !b.ids.includes(p.id));
+      if(!added.length && rs.positions.length===b.ids.length && rs.closedTrades.length===b.closed) return { st:'REJECTED', code:'ENTER_REJECTED', msg:'エンジンが、Entry を受け付けませんでした(状態は変わっていません)', detail:{ reason:blockReason(rs) } };
+      const px = rs.oneMin[rs.cursor1mIdx].c;
+      if(added.length!==1 || rs.positions.length!==b.ids.length + 1 || rs.closedTrades.length!==b.closed || added[0].direction!==a.direction || added[0].entryPrice!==px) return { st:'UNEXPECTED', code:'ENTER_UNEXPECTED_STATE', msg:'Entry の結果が想定と違います' };
+      const c = runCheck(rs, 'IN_PROGRESS'); if(!c.ok) return { st:'UNEXPECTED', code:'RUN_SAVE_MISMATCH', msg:'Runの自動保存の確認に失敗: '+c.why };
+      return { st:'OK', effects:{ position:tradeView(added[0]), run:c.run } }; } });
+}
+function specClose(req, s){
+  const rs = s.rs, a = req.args; if(!s.baseline) throw bad('BASELINE_REQUIRED', '先に set_baseline(所感と赤線)を設定してください');
+  if(replayAtStartState()) throw bad('CLOSE_BEFORE_OPEN', '開始位置では、決済できません');
+  if(!rs.positions.length) throw bad('NO_POSITION', '保有ポジションがありません');
+  if(!a.all && !rs.positions.some(p=> p.id===a.position_id)) throw bad('POSITION_NOT_FOUND', 'その position_id の保有はありません', { open_ids:idsOf(rs) });
+  const d = decisionFor(req, s), k = a.all ? rs.positions.length : 1;
+  return Object.assign(d, { action:'CLOSE', argsRec:a.all ? { all:true } : { position_id:a.position_id },
+    before:()=> ({ ids:idsOf(rs), closed:rs.closedTrades.length }),
+    run:async()=>{ if(a.all) replayCloseAll(); else replayClose(a.position_id); await settleSave(); },
+    check:(b)=>{ if(rs.positions.length===b.ids.length && rs.closedTrades.length===b.closed) return { st:'REJECTED', code:'CLOSE_REJECTED', msg:'エンジンが、決済を受け付けませんでした(状態は変わっていません)', detail:{ reason:blockReason(rs) } };
+      const newly = rs.closedTrades.slice(0, k), want = a.all ? b.ids.slice().sort() : [a.position_id];
+      if(rs.positions.length!==b.ids.length - k || rs.closedTrades.length!==b.closed + k || canon(newly.map(p=> p.id).sort())!==canon(want)) return { st:'UNEXPECTED', code:'CLOSE_UNEXPECTED_STATE', msg:'決済の結果が想定と違います' };
+      const c = runCheck(rs, 'IN_PROGRESS'); if(!c.ok) return { st:'UNEXPECTED', code:'RUN_SAVE_MISMATCH', msg:'Runの自動保存の確認に失敗: '+c.why };
+      return { st:'OK', effects:{ closed:newly.map(closedView), run:c.run } }; } });
+}
+function specFinish(req, s){
+  const rs = s.rs; if(!s.baseline) throw bad('BASELINE_REQUIRED', '先に set_baseline(所感と赤線)を設定してください');
+  if(s.stepped < 1) throw bad('FINISH_NOT_ADVANCED', '1本も進めていないため、Run を確定できません(やり直す時は start の abandon_previous を使います)');
+  if(rs.positions.length) throw bad('POSITIONS_OPEN', '保有ポジションが残っています。先に close してください(根拠つきで決済してから終えます)', { open_ids:idsOf(rs) });
+  const d = decisionFor(req, s);
+  return Object.assign(d, { action:'FINISH', argsRec:{}, endsSession:true,
+    before:()=> ({ run:runView(rs) }),
+    run:async()=>{ const r0 = runView(rs); if(!(r0 && r0.state==='COMPLETED')) await replayPracticeSave({ auto:true, complete:true }); await settleSave(); },
+    check:(b)=>{ const c = runCheck(rs, 'COMPLETED');
+      if(!c.ok){ const unchanged = canon(runView(rs)) === canon(b.run); return unchanged ? { st:'REJECTED', code:'FINISH_FAILED', msg:'Run を確定できませんでした(Run は変わっていません)', detail:{ reason:c.why } } : { st:'UNEXPECTED', code:'RUN_SAVE_MISMATCH', msg:'Runの確定の確認に失敗: '+c.why }; }
+      return { st:'OK', effects:{ run:c.run, closed_trades:rs.closedTrades.length, learning_env:LEARNING_ENV } }; } });
+}
+async function opMut(req){
+  const s = aip.session, rs = s.rs, op = req.op;
+  if(op==='finish' && s.status==='FINISHED') return respond(req, true, { result:{ already_finished:true, run:s.finishedRun || null, learning_env:LEARNING_ENV } }, false);
+  if(s.status==='FINISHED') throw bad('SESSION_FINISHED', 'このセッションは終了しています。新しい練習は start で始めます');
+  if(s.status==='DEGRADED') throw bad('SESSION_DEGRADED', 'セッションの状態を確定できません(DEGRADED)。この練習では、状態を変える操作と finish はできません。observe / export_log は使えます。やり直す時は start(abandon_previous:true)', { degraded:s.degraded, hw:s.hw });
+  if(replayReviewLocked(rs) || rs.answerRevealed === true) throw bad('PHASE_REVIEW', 'Review(答え合わせ)以降は、操作できません');
+  const cursor = cursorOf(rs);
+  if(req.expected_cursor !== cursor) throw bad('CURSOR_MISMATCH', 'expected_cursor が、実際の cursor と違います', { expected:req.expected_cursor, actual:cursor });
+  if(!s.served) throw bad('SNAPSHOT_REQUIRED', '基準のスナップショットがありません。observe(完全)で取ってから、その snapshot を expected_snapshot に指定してください');
+  if(req.expected_snapshot !== s.served.id) throw bad('SNAPSHOT_MISMATCH', 'expected_snapshot が、サーバーが最後に渡したスナップショットと違います(応答の取りこぼし・古い基準)。実行しません', { expected:req.expected_snapshot, actual:s.served.id, hint:'observe(完全)で基準を取り直してください' });
+  const sp = op==='set_baseline' ? specBaseline(req, s) : op==='step' ? specStep(req, s) : op==='enter' ? specEnter(req, s) : op==='close' ? specClose(req, s) : specFinish(req, s);
+  const did = s.id+'-d'+(++s.dn), ctx = ctxOf(s);
+  const decRec = { kind:'decision', sid:s.id, decision_id:did, action:sp.action, req_no:req.req_no, request_id:req.request_id, args:sp.argsRec, cursor_before:cursor, frontier:frontierOf(rs), snapshot:s.served.id, stance:sp.stance, same_as_prev:!!sp.sameAsPrev, prev_id:sp.prevId || null, prev_stance:sp.prevStance || null, stance_changed:!!sp.stanceChanged, root_id:sp.rootId || null, implicit:!!sp.implicit, rationale:sp.rationale || null, resolved:sp.resolved || null, context:ctx, context_hash:sha256hex(canon(ctx)), learning_env:LEARNING_ENV };
+  const w = await logWrite(decRec, 2);
+  if(!w.ok) throw bad('LOG_WRITE_FAILED', '判断の記録を書けなかったため、実行しません(状態は変わっていません)', { reason:w.e });
+  const before = sp.before(); let out;
+  try{ await sp.run(); out = sp.check(before); }catch(e){ out = { st:'UNEXPECTED', code:'EXCEPTION', msg:String(e && e.message || e).slice(0, 160) }; }
+  const resBase = { kind:'result', sid:s.id, decision_id:did, req_no:req.req_no, request_id:req.request_id, action:sp.action };
+  if(out.st==='REJECTED'){ await logWrite(Object.assign({}, resBase, { outcome:'REJECTED', code:out.code, cursor_after:cursorOf(rs) }), 1); throw bad(out.code, out.msg, out.detail); }
+  s.hw = req.req_no; // ここから先は、番号を消費する(結果が不明でも、同じ番号は再実行しない)
+  if(out.st!=='OK'){
+    markDegraded(s, out.code, out.msg);
+    await logWrite(Object.assign({}, resBase, { outcome:'UNKNOWN', code:out.code, message:out.msg, cursor_after:cursorOf(rs) }), 1); await logWrite({ kind:'degraded', sid:s.id, code:out.code, message:out.msg, req_no:req.req_no }, 1);
+    throw new AipError('RESULT_UNKNOWN', '実行結果を確定できません(セッションを DEGRADED にしました)。同じ要求は再実行しません。observe で状態を確認してください: '+out.msg, { code:out.code, hw:s.hw }, 'UNKNOWN');
+  }
+  if(sp.commit) sp.commit(did);
+  const wr = await logWrite(Object.assign({}, resBase, { outcome:'OK', cursor_after:cursorOf(rs), effects:out.effects }), LIM.LOG_RETRY);
+  let we = { ok:true }; if(wr.ok && sp.endsSession){ const run = out.effects.run; we = await logWrite({ kind:'session_end', sid:s.id, end:'FINISHED', practice_run_id:run ? run.practice_run_id : null, run, learning_env:LEARNING_ENV }, LIM.LOG_RETRY); }
+  if(!wr.ok || !we.ok){ markDegraded(s, 'LOG_RESULT_FAILED', (wr.ok ? we.e : wr.e) || ''); throw new AipError('LOG_RESULT_FAILED', '実行しましたが、結果の記録を書けませんでした。セッションは DEGRADED です(状態を確定できないため、finish で正常完了にはできません)', { effects:out.effects, hw:s.hw, reason:(wr.ok ? we.e : wr.e) }, true); }
+  if(sp.endsSession){ s.status = 'FINISHED'; s.finishedRun = out.effects.run; }
+  if(sp.rationale && !sp.implicit && op!=='set_baseline') s.prevDec = { id:did, root:sp.sameAsPrev ? sp.rootId : did, stance:sp.stance };
+  else if(sp.sameAsPrev) s.prevDec = { id:did, root:sp.rootId, stance:sp.prevStance };
+  let delta = null, snap = {};
+  try{ const prevS = s.served, nx = snapOf(rs, prevS.args); nx.no = ++aip.snapNo; delta = makeDelta(prevS.obs, nx.obs); s.served = nx; snap = { snapshot:nx.id, base_snapshot:prevS.id, snap_no:nx.no }; }
+  catch(e){ s.served = null; snap = { snapshot:null, snapshot_required:true, note:'差分を作れませんでした。observe(完全)で基準を取り直してください' }; }
+  return respond(req, true, Object.assign({ result:{ action:sp.action, decision_id:did, effects:out.effects, learning_env:op==='finish' ? LEARNING_ENV : undefined }, delta }, snap), true);
+}
+
+/* ---------- export_log(未完了の練習がある間は、その練習自身のログだけ) ---------- */
+async function opExport(req){
+  const a = req.args;
+  if(!(await logOpen())) throw bad('LOG_UNAVAILABLE', 'AIログのDBを開けません');
+  const r = await logReadAll(); if(!r.ok) throw bad('LOG_UNAVAILABLE', 'AIログを読めません', { reason:r.e });
+  const sess = sessionsOfLog(r.events), unfinished = [...sess.values()].filter(x=> x.status==='ACTIVE'), live = aip.session;
+  let allowed = null, scope;
+  if(unfinished.length){ const cur = unfinished[unfinished.length - 1]; allowed = new Set([cur.sid]);
+    if(a.session!==undefined && a.session!==cur.sid) throw bad('EXPORT_RESTRICTED', '未完了の練習があるため、その練習自身のログだけを返せます(過去のセッションのログは、練習を完了または中止した後に取得できます)', { allowed_session:cur.sid });
+    scope = { restricted:true, session:cur.sid, reason:'未完了の練習があるため、その練習自身のログだけを返します' }; }
+  else { if(a.session!==undefined){ if(!sess.has(a.session)) throw bad('SESSION_UNKNOWN', 'そのセッションのログはありません'); allowed = new Set([a.session]); } scope = { restricted:false, session:a.session || null }; }
+  const list = r.events.filter(e=> e.sid && (!allowed || allowed.has(e.sid)) && e.n > (a.after_n || 0)), out = []; let bytes = 0, more = false;
+  for(const e of list){ const len = utf8Len(JSON.stringify(e)); if(out.length && bytes + len > LIM.EXPORT_BYTES){ more = true; break; } out.push(e); bytes += len; }
+  const resultOf = new Set(r.events.filter(e=> e.kind==='result').map(e=> e.decision_id));
+  const sessions = [...sess.values()].filter(x=> !allowed || allowed.has(x.sid)).map(x=> ({ sid:x.sid, status:x.status, market:x.market, market_date:x.market_date, interrupted:x.status==='ACTIVE' && !(live && live.id===x.sid && sessionAlive()) }));
+  const noResult = out.filter(e=> e.kind==='decision' && !resultOf.has(e.decision_id)).map(e=> e.decision_id);
+  return respond(req, true, { result:{ scope, sessions, events:out, event_count:out.length, next_after_n:out.length ? out[out.length-1].n : (a.after_n || 0), has_more:more, decisions_without_result:noResult, note:'result が無い decision は、実行結果が不明です(中断・記録の失敗)' } }, false);
+}
+
 /* ---------- 画面(AIモード中は、これだけ) ---------- */
 const STYLE = 'font:13px/1.55 -apple-system,"Hiragino Sans","Noto Sans JP",sans-serif;color:#e6e6e6;max-width:1100px;margin:0 auto;padding:14px;';
 const BOX = 'background:#161a22;border:1px solid #2c3442;border-radius:8px;padding:10px 12px;margin:0 0 10px;';
@@ -38312,14 +38809,16 @@ const MONO = 'font:12px/1.5 ui-monospace,Menlo,Consolas,monospace;';
 const EXAMPLES = '{"schema":"ai_practice_v1","request_id":"req-001","op":"status"}\n\n'
  + '{"schema":"ai_practice_v1","request_id":"req-002","op":"start","args":{"market":"NY","date":"2026-07-24"}}\n\n'
  + '{"schema":"ai_practice_v1","request_id":"req-003","session_id":"(startの応答の session_id)","op":"observe"}\n\n'
- + '{"schema":"ai_practice_v1","request_id":"req-004","session_id":"(同じ)","expected_cursor":"(直前の応答の cursor)","op":"observe","args":{"m1_bars":60,"m5_bars":120}}';
+ + '{"schema":"ai_practice_v1","request_id":"req-004","session_id":"(同じ)","expected_cursor":"(直前の応答の cursor)","op":"observe","args":{"m1_bars":60,"m5_bars":120}}\n\n'
+ + '{"schema":"ai_practice_v1","request_id":"req-005","session_id":"(同じ)","req_no":1,"expected_cursor":"(直前の cursor)","expected_snapshot":"(直前の snapshot)","op":"set_baseline","args":{"facts":"…","interpretation":"…","expectation":"…","red_lines":[1.3396]}}\n\n'
+ + '{"schema":"ai_practice_v1","request_id":"req-006","session_id":"(同じ)","req_no":2,"expected_cursor":"…","expected_snapshot":"…","op":"step","args":{"decision":{"same_as_prev":true}}}';
 function uiRender(){
   const app = document.getElementById('app'); if(!app) return;
   if(document.getElementById('aipRoot')){ uiRefresh(); return; }
   app.style.maxWidth = 'none';
   app.innerHTML = `<div id="aipRoot" style="${STYLE}">
   <div style="${BOX}"><div style="font-size:16px;font-weight:700;">AI練習 <span style="font-weight:400;color:#9aa4b2;font-size:12px;">${esc(BUILD)}</span></div>
-  <div style="color:#9aa4b2;font-size:12px;margin-top:2px;">このブラウザは AIモード です。入力欄にJSONを貼り付けて「実行」を押すと、応答欄にJSONが出ます。P0 の操作は status / start / observe だけです(時間を進める・売買する操作は、まだありません)。</div></div>
+  <div style="color:#9aa4b2;font-size:12px;margin-top:2px;">このブラウザは AIモード です。入力欄にJSONを貼り付けて「実行」を押すと、応答欄にJSONが出ます。P1 の操作: status / start / observe / set_baseline / step / enter / close / finish / export_log。取引コストなしの学習環境です。</div></div>
   <div id="aipStatus" style="${BOX}${MONO}"></div>
   <div style="${BOX}"><label for="aipReq" style="font-weight:600;">要求(JSON)</label>
   <textarea id="aipReq" spellcheck="false" style="${MONO}width:100%;height:150px;margin:6px 0;background:#0e1117;color:#e6e6e6;border:1px solid #2c3442;border-radius:6px;padding:8px;box-sizing:border-box;" placeholder='{"schema":"ai_practice_v1","request_id":"req-001","op":"status"}'></textarea>
